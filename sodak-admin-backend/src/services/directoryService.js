@@ -35,6 +35,8 @@ async function listStudents({ adminId, status, regionId, q, includeDeleted, unas
                 WHERE ${where.join(' AND ')}`;
 
   const total = (await query(`SELECT COUNT(*) AS n ${from}`, params)).rows[0].n;
+  const limitIdx = params.length + 1;
+  const offsetIdx = params.length + 2;
   const { rows } = await query(
     `SELECT u.user_id, u.email, u.account_status, cp.first_name, cp.last_name,
             cp.region_id, rg.region_name, u.created_at, u.deleted_at, u.approved_at, u.rejected_at, u.rejection_reason,
@@ -42,8 +44,8 @@ async function listStudents({ adminId, status, regionId, q, includeDeleted, unas
               WHERE a.user_id = u.user_id AND a.revoked_at IS NULL LIMIT 1) AS assigned_admin_id
        ${from}
       ORDER BY u.created_at DESC, u.user_id DESC
-      LIMIT ${size} OFFSET ${offset}`,
-    params);
+      LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+    [...params, size, offset]);
   return pageOf(rows, page, size, total);
 }
 
@@ -65,8 +67,8 @@ async function listByRole(roleName, { page, size, offset }) {
 
   const { rows } = await query(
     `SELECT u.user_id, u.email, u.account_status, u.created_at, ur.assigned_at, ${extra}
-       ${base} ORDER BY u.user_id LIMIT ${size} OFFSET ${offset}`,
-    [roleName]);
+       ${base} ORDER BY u.user_id LIMIT $2 OFFSET $3`,
+    [roleName, size, offset]);
   return pageOf(rows, page, size, total);
 }
 
@@ -81,11 +83,13 @@ async function listAuditLogs({ action, targetType, actorId, targetId }, { page, 
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const total = (await query(`SELECT COUNT(*) AS n FROM audit_logs al ${w}`, params)).rows[0].n;
+  const limitIdx = params.length + 1;
+  const offsetIdx = params.length + 2;
   const { rows } = await query(
     `SELECT al.audit_id, al.actor_user_id, au.email AS actor_email, al.action, al.target_type, al.target_id, al.details, al.created_at
        FROM audit_logs al JOIN users au ON au.user_id = al.actor_user_id
-       ${w} ORDER BY al.created_at DESC, al.audit_id DESC LIMIT ${size} OFFSET ${offset}`,
-    params);
+       ${w} ORDER BY al.created_at DESC, al.audit_id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+    [...params, size, offset]);
   return pageOf(rows, page, size, total);
 }
 

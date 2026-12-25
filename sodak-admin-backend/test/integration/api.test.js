@@ -298,12 +298,17 @@ test('refresh-token rotation: reuse is refused, parallel refreshes yield exactly
   assert.equal((await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: t.refreshToken } })).status, 401);
 });
 
-test('JWT attacks: forged role claim, wrong secret and disabled-after-issue are all refused', async () => {
+test('JWT attacks: forged role claim, wrong secret, missing issuer/audience and disabled-after-issue are all refused', async () => {
   const jwt = require('jsonwebtoken');
   const forged = jwt.sign({ roles: ['SUPERADMIN'] }, 'attacker-secret-attacker-secret-1234567', { subject: String(T.s1) });
   assert.equal((await api('GET', '/api/v1/superadmin/admins', { token: forged })).status, 401);
+  // token without issuer/audience is rejected even with the correct secret
+  const noIssuer = jwt.sign({ roles: ['SUPERADMIN'] }, process.env.JWT_SECRET, { subject: String(T.s1) });
+  assert.equal((await api('GET', '/api/v1/superadmin/admins', { token: noIssuer })).status, 401, 'missing issuer/audience -> 401');
   // correctly signed token of a STUDENT that claims SUPERADMIN: DB roles win
-  const lying = jwt.sign({ roles: ['SUPERADMIN'] }, process.env.JWT_SECRET, { subject: String(T.s1) });
+  const lying = jwt.sign({ roles: ['SUPERADMIN'] }, process.env.JWT_SECRET, {
+    subject: String(T.s1), issuer: 'sodak-admin-backend', audience: 'sodak-platform',
+  });
   assert.equal((await api('GET', '/api/v1/superadmin/admins', { token: lying })).status, 403);
   // admin disabled directly in the DB: the still-valid token stops working immediately
   const tmp = await api('POST', '/api/v1/superadmin/admins', { token: T.sa, body: { email: 'tmpadmin@sodak.test', password: 'AdminPass#12345' } });
@@ -402,4 +407,78 @@ test('SCALE: a 5,000-student region lists, filters and pages quickly', async () 
   for (const [name, ms] of [['sync', syncMs], ['list', list.ms], ['pending', pend.ms], ['search', search.ms]]) assert.ok(ms < 1500, `${name} took ${ms}ms`);
   // sync is idempotent
   assert.equal((await api('POST', `/api/v1/superadmin/regions/${reg}/sync`, { token: T.sa })).data.added, 0);
+});
+
+/* ======================= new feature tests ======================= */
+
+test('logout-all revokes every active refresh token', async () => {
+  const a = (await api('POST', '/api/v1/auth/login', { body: { email: 's1@stu.test', password: 'StudentPass#123' } })).data;
+  const b = (await api('POST', '/api/v1/auth/login', { body: { email: 's1@stu.test', password: 'StudentPass#123' } })).data;
+  const r = await api('POST', '/api/v1/auth/logout-all', { token: a.accessToken });
+  assert.equal(r.status, 200);
+  assert.ok(r.data.revokedCount >= 2);
+  assert.equal((await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: a.refreshToken } })).status, 401);
+  assert.equal((await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: b.refreshToken } })).status, 401);
+});
+
+test('CORS: preflight returns expected headers', async () => {
+  const res = await fetch(base + '/api/v1/auth/login', { method: 'OPTIONS' });
+  assert.equal(res.status, 204);
+  assert.ok(res.headers.get('access-control-allow-origin'));
+  assert.ok(res.headers.get('access-control-allow-methods'));
+});
+
+test('request-id: every response includes X-Request-Id', async () => {
+  const res = await fetch(base + '/actuator/health');
+  assert.ok(res.headers.get('x-request-id'));
+});
+
+test('health check returns UP when the database is reachable', async () => {
+  const res = await api('GET', '/actuator/health');
+  assert.equal(res.status, 200);
+  assert.equal(res.data.status, 'UP');
+});
+
+/* ======================= Phase 2 tests ======================= */
+
+test('request-id: malicious X-Request-Id is replaced, valid one is forwarded', async () => {
+  const bad = await fetch(base + '/actuator/health', { headers: { 'x-request-id': '<script>alert(1)</script>' } });
+  const id = bad.headers.get('x-request-id');
+  assert.ok(id);
+  assert.ok(!id.includes('<script>'), 'dangerous request ID must be rejected');
+
+  const good = await fetch(base + '/actuator/health', { headers: { 'x-request-id': 'abc-123/test:ok' } });
+  assert.equal(good.headers.get('x-request-id'), 'abc-123/test:ok');
+});
+
+test('session versioning: logout-all invalidates existing access tokens', async () => {
+  const login1 = (await api('POST', '/api/v1/auth/login', { body: { email: 's1@stu.test', password: 'StudentPass#123' } })).data;
+  assert.equal((await api('GET', '/api/v1/auth/me', { token: login1.accessToken })).status, 200);
+  await api('POST', '/api/v1/auth/logout-all', { token: login1.accessToken });
+  const check = await api('GET', '/api/v1/auth/me', { token: login1.accessToken });
+  assert.equal(check.status, 401, 'access token must be rejected after logout-all due to session version bump');
+  const login2 = (await api('POST', '/api/v1/auth/login', { body: { email: 's1@stu.test', password: 'StudentPass#123' } })).data;
+  assert.equal((await api('GET', '/api/v1/auth/me', { token: login2.accessToken })).status, 200, 'fresh login works after logout-all');
+});
+
+test('refresh-token family revocation is committed even when the error is thrown', async () => {
+  const login1 = (await api('POST', '/api/v1/auth/login', { body: { email: 's1@stu.test', password: 'StudentPass#123' } })).data;
+  const rotated = (await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: login1.refreshToken } })).data;
+  assert.ok(rotated.refreshToken);
+  const reuse = await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: login1.refreshToken } });
+  assert.equal(reuse.status, 401, 'reuse of old token is rejected');
+  const secondReuse = await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: rotated.refreshToken } });
+  assert.equal(secondReuse.status, 401, 'entire family is dead after reuse — the revocation was committed, not rolled back');
+});
+
+test('audit_logs are immutable: UPDATE and DELETE are blocked by trigger', async () => {
+  const logs = await query('SELECT log_id FROM audit_logs LIMIT 1');
+  if (logs.rows[0]) {
+    await assert.rejects(
+      query('UPDATE audit_logs SET action = $1 WHERE log_id = $2', ['TAMPERED', logs.rows[0].log_id]),
+      /immutable/, 'UPDATE on audit_logs must be rejected');
+    await assert.rejects(
+      query('DELETE FROM audit_logs WHERE log_id = $1', [logs.rows[0].log_id]),
+      /immutable/, 'DELETE on audit_logs must be rejected');
+  }
 });

@@ -22,7 +22,7 @@ async function authenticate(req, _res, next) {
 
     const userId = Number(claims.sub);
     const { rows } = await query(
-      `SELECT u.user_id, u.email, u.account_status, u.deleted_at,
+      `SELECT u.user_id, u.email, u.account_status, u.deleted_at, u.session_version,
               COALESCE(array_agg(r.role_name) FILTER (WHERE r.role_name IS NOT NULL), '{}') AS roles
          FROM users u
          LEFT JOIN user_roles ur ON ur.user_id = u.user_id
@@ -33,6 +33,10 @@ async function authenticate(req, _res, next) {
     );
     const u = rows[0];
     if (!u || u.deleted_at || u.account_status !== 'ACTIVE') throw ApiError.unauthorized('Account is not active');
+
+    const tokenSv = claims.sv || 1;
+    const dbSv = u.session_version || 1;
+    if (tokenSv < dbSv) throw ApiError.unauthorized('Session has been revoked');
 
     req.user = { id: u.user_id, email: u.email, roles: u.roles };
     next();

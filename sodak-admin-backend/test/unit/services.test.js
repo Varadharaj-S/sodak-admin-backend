@@ -306,7 +306,7 @@ test('listAuditLogs and listByRole build the expected filters', async () => {
   h.script([[/COUNT\(\*\)/, h.result([{ n: 0 }])]]);
   const page = await directory.listByRole('ADMIN', { page: 1, size: 5, offset: 5 });
   assert.equal(page.page, 1);
-  assert.match(h.calls[1].sql, /OFFSET 5/);
+  assert.deepEqual(h.calls[1].params, ['ADMIN', 5, 5], 'LIMIT/OFFSET are bind parameters');
 });
 
 /* -------------------------------- bootstrap -------------------------------- */
@@ -338,6 +338,19 @@ test('bootstrap: refuses to create a super admin from a weak or missing password
 });
 
 /* ---------------------------------- export ---------------------------------- */
+
+/* ---------------------------------- export security ---------------------------------- */
+
+test('export: formula injection characters are prefixed with a single quote', () => {
+  const { sanitizeCell } = require('../../src/services/exportService');
+  assert.equal(sanitizeCell('=CMD()'), "'=CMD()");
+  assert.equal(sanitizeCell('+SUM(A1)'), "'+SUM(A1)");
+  assert.equal(sanitizeCell('-1+2'), "'-1+2");
+  assert.equal(sanitizeCell('@mention'), "'@mention");
+  assert.equal(sanitizeCell('normal text'), 'normal text');
+  assert.equal(sanitizeCell(42), 42);
+  assert.equal(sanitizeCell(null), null);
+});
 
 test('college export: 404 for unknown college; otherwise a workbook with one row per member', async () => {
   h.script([[/FROM colleges WHERE college_id/, h.result([])]]);

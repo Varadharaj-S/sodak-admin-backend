@@ -19,4 +19,11 @@ const env = {
 
 if (env.jwtSecret.length < 32) throw new Error('JWT_SECRET must be at least 32 characters');
 
+if (process.env.NODE_ENV === 'production') {
+  if (/CHANGEME/i.test(env.jwtSecret)) throw new Error('JWT_SECRET contains placeholder value — set a real secret');
+  if (env.superAdminPassword && /CHANGEME/i.test(env.superAdminPassword)) {
+    throw new Error('SUPERADMIN_PASSWORD contains placeholder value — set a real password');
+  }
+}
+
 module.exports = env;

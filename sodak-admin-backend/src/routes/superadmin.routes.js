@@ -3,6 +3,7 @@ const { z } = require('zod');
 const { withTx } = require('../config/db');
 const { asyncHandler, validate, pathId, intQuery, paging } = require('../utils/http');
 const { authenticate, requireAnyRole } = require('../middleware/auth');
+const ApiError = require('../utils/ApiError');
 const sa = require('../services/superAdminService');
 const regions = require('../services/regionService');
 const directory = require('../services/directoryService');
@@ -152,9 +153,13 @@ router.get('/colleges/:collegeId/performance/export', asyncHandler(async (req, r
 }));
 
 router.get('/audit-logs', asyncHandler(async (req, res) => {
-  const { action, targetType, targetId } = req.query;
+  const { action, targetType } = req.query;
+  const targetId = req.query.targetId;
+  if (targetId !== undefined && targetId !== '' && !/^[A-Za-z0-9:_-]{1,255}$/.test(targetId)) {
+    throw ApiError.badRequest('targetId must be alphanumeric (max 255 chars)');
+  }
   res.json(await directory.listAuditLogs(
-    { action, targetType, actorId: intQuery(req.query, 'actorId'), targetId }, paging(req.query)));
+    { action, targetType, actorId: intQuery(req.query, 'actorId'), targetId: targetId || undefined }, paging(req.query)));
 }));
 
 module.exports = router;

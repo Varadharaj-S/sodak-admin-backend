@@ -7,14 +7,34 @@ const { createApp } = require('./app');
 const { registerListeners } = require('./services/eventBus');
 const { ensureSuperAdmin } = require('./services/bootstrapService');
 
+const SHUTDOWN_TIMEOUT_MS = 15_000;
+
 async function main() {
   registerListeners();
   await ensureSuperAdmin();
   const server = createApp().listen(env.port, () => console.log(`Sodak admin backend listening on :${env.port}`));
 
-  const shutdown = () => server.close(async () => { await pool.end(); process.exit(0); });
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] ${signal} received, draining connections...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[shutdown] timed out, forcing exit');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
+    server.close(async () => {
+      clearTimeout(forceTimer);
+      await pool.end().catch(() => {});
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (err) => {
+    console.error('[unhandledRejection]', err);
+  });
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

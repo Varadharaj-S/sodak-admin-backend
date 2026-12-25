@@ -15,7 +15,7 @@ const SOURCES = {
 async function listAuthored(kind, authorId, { page, size, offset }) {
   const s = SOURCES[kind];
   const total = (await query(s.count, [authorId])).rows[0].n;
-  const { rows } = await query(`${s.list} LIMIT ${size} OFFSET ${offset}`, [authorId]);
+  const { rows } = await query(`${s.list} LIMIT $2 OFFSET $3`, [authorId, size, offset]);
   return pageOf(rows, page, size, total);
 }
 

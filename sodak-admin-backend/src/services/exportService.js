@@ -2,6 +2,15 @@ const ExcelJS = require('exceljs');
 const { query } = require('../config/db');
 const ApiError = require('../utils/ApiError');
 
+const FORMULA_CHARS = new Set(['=', '+', '-', '@', '\t', '\r', '\n']);
+function sanitizeCell(value) {
+  if (typeof value !== 'string') return value;
+  if (FORMULA_CHARS.has(value.charAt(0))) return `'${value}`;
+  return value;
+}
+
+const EXPORT_MAX_ROWS = Number(process.env.EXPORT_MAX_ROWS || 10000);
+
 /** College-level coding + contest performance workbook (GAP-08: colleges / college_memberships are Core). */
 async function collegePerformanceWorkbook(collegeId) {
   const college = await query('SELECT college_id, college_name FROM colleges WHERE college_id = $1', [collegeId]);
@@ -22,8 +31,9 @@ async function collegePerformanceWorkbook(collegeId) {
        LEFT JOIN (SELECT candidate_id, COUNT(*) AS contests_played, SUM(total_score) AS total_score
                     FROM contest_standings GROUP BY candidate_id) c ON c.candidate_id = u.user_id
       WHERE cm.college_id = $1 AND u.deleted_at IS NULL
-      ORDER BY solved_problems DESC, contest_score DESC, u.user_id`,
-    [collegeId]);
+      ORDER BY solved_problems DESC, contest_score DESC, u.user_id
+      LIMIT $2`,
+    [collegeId, EXPORT_MAX_ROWS]);
 
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Sodak Coding Platform';
@@ -41,9 +51,13 @@ async function collegePerformanceWorkbook(collegeId) {
   ];
   ws.getRow(1).font = { bold: true };
   ws.views = [{ state: 'frozen', ySplit: 1 }];
-  rows.forEach((r) => ws.addRow({ ...r, contest_score: Number(r.contest_score) }));
+  rows.forEach((r) => {
+    const safe = {};
+    for (const [k, v] of Object.entries(r)) safe[k] = k === 'contest_score' ? Number(v) : sanitizeCell(v);
+    ws.addRow(safe);
+  });
 
   return { workbook: wb, collegeName: college.rows[0].college_name, rowCount: rows.length };
 }
 
-module.exports = { collegePerformanceWorkbook };
+module.exports = { collegePerformanceWorkbook, sanitizeCell };

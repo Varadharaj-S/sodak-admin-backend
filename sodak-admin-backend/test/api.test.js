@@ -1,5 +1,7 @@
-// Integration test: runs the real app against a real PostgreSQL database.
-// Needs TEST_DATABASE_URL (a throw-away database - its public schema is DROPPED and re-created).
+// HISTORICAL: This file is the original integration test with root-relative imports.
+// It has been superseded by test/integration/api.test.js (which has correct paths).
+// It is deliberately excluded from "npm test" (the glob matches test/unit/*.test.js
+// and test/integration/*.test.js, not test/*.test.js).  Kept for reference only.
 process.env.NODE_ENV = 'test';
 process.env.DATABASE_URL = process.env.TEST_DATABASE_URL || 'postgres://postgres@localhost:5432/sodak_test';
 process.env.JWT_SECRET = 'test-secret-test-secret-test-secret-123';

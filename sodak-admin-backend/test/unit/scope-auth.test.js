@@ -134,7 +134,7 @@ test('login: PENDING and DISABLED accounts get 403 only AFTER the password is pr
   assert.equal((await authService.login('a@x', 'pw-correct-1').catch((e) => e)).status, 401);
 });
 
-test('login: success issues a hashed refresh token and normalises the email', async () => {
+test('login: success issues a hashed refresh token with a family_id and normalises the email', async () => {
   const hash = bcrypt.hashSync('pw-correct-1', 4);
   h.script([[/SELECT \* FROM users WHERE email/, h.result([{ user_id: 1, email: 'a@x', password_hash: hash, account_status: 'ACTIVE', deleted_at: null }])],
             [/FROM user_roles ur JOIN roles/, h.result([{ role_name: 'ADMIN' }])]]);
@@ -142,19 +142,56 @@ test('login: success issues a hashed refresh token and normalises the email', as
   assert.deepEqual(h.calls[0].params, ['a@x']);
   const ins = h.calls.find((c) => /INSERT INTO refresh_tokens/.test(c.sql));
   assert.match(ins.params[1], /^[0-9a-f]{64}$/); assert.notEqual(ins.params[1], out.refreshToken);
+  assert.equal(ins.params[1], ins.params[2], 'login creates a new family (family_id = token_hash)');
   assert.deepEqual(out.roles, ['ADMIN']);
 });
 
-test('refresh: unknown / reused / expired token -> 401 (revoke is one atomic UPDATE ... RETURNING)', async () => {
-  h.script([[/UPDATE refresh_tokens SET revoked_at/, h.result([], 0)]]);
+test('refresh: unknown token -> 401', async () => {
+  h.script([[/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([])]]);
   assert.equal((await authService.refresh('x'.repeat(43)).catch((e) => e)).status, 401);
-  const upd = h.calls.find((c) => /UPDATE refresh_tokens/.test(c.sql));
-  assert.match(upd.sql, /revoked_at IS NULL AND expires_at > NOW\(\)/);
+});
+
+test('refresh: reused token triggers family revocation', async () => {
+  const revokeCalled = { value: false };
+  h.script([
+    [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-123' }])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*FOR UPDATE/, h.result([{}, {}])],
+    [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
+      h.result([{ user_id: 1, revoked_at: new Date(), expires_at: new Date(Date.now() + 86400000) }])],
+    [/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/, (sql, params) => {
+      revokeCalled.value = true;
+      assert.deepEqual(params, ['fam-123']);
+      return h.result([], 3);
+    }],
+  ]);
+  assert.equal((await authService.refresh('stolen'.repeat(8)).catch((e) => e)).status, 401);
+  assert.equal(revokeCalled.value, true, 'entire family must be revoked');
+  assert.ok(h.usedSql(/WHERE family_id = \$1 AND revoked_at IS NULL/));
+});
+
+test('refresh: family revocation commits via return (not throw) so withTx does not rollback', async () => {
+  h.script([
+    [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-reuse' }])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*FOR UPDATE/, h.result([{}])],
+    [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
+      h.result([{ user_id: 1, revoked_at: new Date(), expires_at: new Date(Date.now() + 86400000) }])],
+    [/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/, h.result([], 5)],
+  ]);
+  const err = await authService.refresh('reused'.repeat(8)).catch((e) => e);
+  assert.equal(err.status, 401);
+  assert.ok(h.usedSql(/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/),
+    'revocation query ran to completion inside committed transaction');
 });
 
 test('refresh: a token whose owner was disabled meanwhile is refused', async () => {
-  h.script([[/UPDATE refresh_tokens SET revoked_at/, h.result([{ user_id: 3 }])],
-            [/SELECT \* FROM users WHERE user_id/, h.result([{ user_id: 3, account_status: 'DISABLED', deleted_at: null }])]]);
+  h.script([
+    [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-dis' }])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*FOR UPDATE/, h.result([{}])],
+    [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
+      h.result([{ user_id: 3, revoked_at: null, expires_at: new Date(Date.now() + 86400000) }])],
+    [/UPDATE refresh_tokens SET revoked_at.*WHERE token_hash/, h.result([], 1)],
+    [/SELECT \* FROM users WHERE user_id/, h.result([{ user_id: 3, account_status: 'DISABLED', deleted_at: null }])],
+  ]);
   assert.equal((await authService.refresh('y'.repeat(43)).catch((e) => e)).status, 401);
 });
 

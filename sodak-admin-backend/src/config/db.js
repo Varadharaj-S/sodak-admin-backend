@@ -8,7 +8,9 @@ const pool = new Pool({
   connectionString: env.databaseUrl,
   max: Number(process.env.PG_POOL_MAX || 20),
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 15000, // fail with a clear error instead of waiting forever for a connection
+  connectionTimeoutMillis: 15000,
+  statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 30000),
+  idle_in_transaction_session_timeout: Number(process.env.PG_IDLE_TX_TIMEOUT_MS || 60000),
 });
 
 // An idle client can be dropped by the server (restart, network). Without a handler this 'error' event crashes the process.

@@ -7,6 +7,7 @@ class ApiError extends Error {
   static unauthorized(m) { return new ApiError(401, m); }
   static forbidden(m)    { return new ApiError(403, m); }
   static notFound(m)     { return new ApiError(404, m); }
-  static conflict(m)     { return new ApiError(409, m); }
+  static conflict(m)         { return new ApiError(409, m); }
+  static tooManyRequests(m)  { return new ApiError(429, m); }
 }
 module.exports = ApiError;
