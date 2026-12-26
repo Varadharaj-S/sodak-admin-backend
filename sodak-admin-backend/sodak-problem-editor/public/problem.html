@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Problem · Sodak</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <header class="site-header" id="site-header"></header>
+  <main class="workspace">
+    <section class="panel left" aria-label="Problem">
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" id="tab-problem" aria-selected="true" aria-controls="pane-problem" type="button">Problem</button>
+        <button class="tab" role="tab" id="tab-subs" aria-selected="false" aria-controls="pane-subs" type="button">My submissions</button>
+      </div>
+      <div class="scroll" id="pane-problem" role="tabpanel" aria-labelledby="tab-problem"><p class="hint">Loading problem…</p></div>
+      <div class="scroll" id="pane-subs" role="tabpanel" aria-labelledby="tab-subs" hidden></div>
+    </section>
+
+    <section class="panel right" aria-label="Code editor">
+      <div class="toolbar">
+        <label class="sr-only" for="lang">Language</label>
+        <select class="field" id="lang" disabled></select>
+        <span class="verify" id="verify" aria-live="polite"></span>
+        <span class="spacer"></span>
+        <button class="btn" id="run-btn" type="button" title="Run against the sample testcases (Ctrl+Enter)" disabled>Run</button>
+        <button class="btn primary" id="submit-btn" type="button" disabled>Submit</button>
+      </div>
+      <div class="editor">
+        <pre class="gutter" id="gutter" aria-hidden="true">1</pre>
+        <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Code editor" disabled></textarea>
+      </div>
+      <div class="console">
+        <div class="tabs" role="tablist">
+          <button class="tab" role="tab" id="tab-results" aria-selected="true" aria-controls="out-results" type="button">Results</button>
+          <button class="tab" role="tab" id="tab-custom" aria-selected="false" aria-controls="out-custom" type="button">Custom input</button>
+        </div>
+        <div class="scroll" id="out-results" role="tabpanel" aria-labelledby="tab-results" aria-live="polite"><p class="hint">Run your code to check it against the sample testcases.</p></div>
+        <div class="scroll" id="out-custom" role="tabpanel" aria-labelledby="tab-custom" hidden>
+          <label class="sr-only" for="custom-input">Custom input</label>
+          <textarea class="field" id="custom-input" rows="4" placeholder="Type any input your program reads from the keyboard"></textarea>
+          <p><button class="btn" id="custom-run" type="button" disabled>Run with this input</button></p>
+          <div id="custom-out"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="/js/problem.js"></script>
+</body>
+</html>

@@ -1,0 +1,199 @@
+# Everything on one server: the API, its PostgreSQL, and Judge0 CE (the open source code execution engine).
+# The API reaches Judge0 by its internal name (http://judge0-server:2358). That address exists only inside
+# this compose network: nobody has to manage a link, and users only ever open the website on port 3000.
+#
+#   node scripts/init-secrets.js     # once: creates .env and judge0/judge0.conf with random secrets
+#   sh scripts/make-dev-cert.sh      # LOCAL REHEARSAL only. Production: put the real certificate in deploy/certs (see deploy/nginx.conf)
+#   docker compose up -d --build     # starts everything; HTTPS on 443, port 80 only redirects
+#
+# Judge0 needs Linux with cgroup v1 (see README, "Deploy on your server").
+
+x-judge0: &judge0
+  image: judge0/judge0:1.13.1
+  volumes:
+    - ./judge0/judge0.conf:/judge0.conf:ro
+  privileged: true            # Judge0's sandbox (isolate) needs it
+  restart: unless-stopped
+  depends_on: [judge0-db, judge0-redis]
+
+# One image, three kinds of process. Scale the parts that need it:
+#   docker compose up -d --scale api=2 --scale worker=3     two API replicas behind nginx, three judging workers (also give Judge0 more workers)
+#   after changing the number of api replicas:  docker compose exec nginx nginx -s reload
+#   The API is stateless: rate limits and the leaderboard cache live in Redis.
+x-app-env: &app-env
+  NODE_ENV: production
+  JWT_SECRET: ${JWT_SECRET:?run node scripts/init-secrets.js first}
+  DATABASE_URL: postgres://sodak:${APP_DB_PASSWORD:?run node scripts/init-secrets.js first}@app-db:5432/sodak
+  REDIS_URL: redis://:${APP_REDIS_PASSWORD:?run node scripts/init-secrets.js first}@app-redis:6379
+  JUDGE0_URL: http://judge0-server:2358
+  JUDGE0_AUTH_TOKEN: ${JUDGE0_AUTH_TOKEN:?run node scripts/init-secrets.js first}
+  SEED: ${SEED:-true}                      # sample problems on the first start only (no demo account in production)
+  TRUST_PROXY: ${TRUST_PROXY:-1}           # nginx is always in front, so use the address it saw (see deploy/nginx.conf)
+  CORS_ORIGIN: ${CORS_ORIGIN:-}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+  JUDGE0_MAX_PARALLEL_BATCHES: ${JUDGE0_MAX_PARALLEL_BATCHES:-4}
+  JUDGE0_GLOBAL_MAX_BATCHES: ${JUDGE0_GLOBAL_MAX_BATCHES:-16}          # cluster-wide, through Redis: size with scripts/judge0-capacity.mjs
+  RUN_GLOBAL_MAX_INFLIGHT: ${RUN_GLOBAL_MAX_INFLIGHT:-128}
+  QUEUE_SHED_PRACTICE_DEPTH: ${QUEUE_SHED_PRACTICE_DEPTH:-2000}
+  QUEUE_MAX_DEPTH: ${QUEUE_MAX_DEPTH:-10000}
+  IP_LIMIT_PER_MIN: ${IP_LIMIT_PER_MIN:-3000}
+  FORCE_HTTPS: ${FORCE_HTTPS:-true}        # the API itself refuses plain HTTP (health probes excepted)
+  PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}        # https://code.example.com
+  # The fleet the database must be able to hold; checked at start-up against max_connections (production refuses an impossible fleet)
+  EXPECTED_API_REPLICAS: ${API_REPLICAS:-2}
+  EXPECTED_WORKER_REPLICAS: ${WORKER_REPLICAS:-2}
+  EXPECTED_SCHEDULER_REPLICAS: "1"
+
+x-app: &app
+  build: .
+  image: sodak-api:local
+  restart: unless-stopped
+  depends_on:
+    app-db:
+      condition: service_healthy
+    app-redis:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  migrate:                      # one-shot: applies pending schema migrations before any app process starts
+    build: .
+    image: sodak-api:local
+    restart: "no"
+    command: ["node", "scripts/migrate.js", "up"]
+    environment:
+      <<: *app-env
+      ROLE: scheduler
+    healthcheck:
+      disable: true
+    depends_on:
+      app-db:
+        condition: service_healthy
+
+  api:                          # stateless web/API process; replicas come from API_REPLICAS (default 2)
+    <<: *app
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+    expose:
+      - "3000"                    # not published: reached only through nginx
+    environment:
+      <<: *app-env
+      ROLE: api
+      PORT: 3000
+
+  nginx:                        # the only public entry point: spreads traffic over every api replica
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:8080"     # plain HTTP: certificate challenge + redirect to HTTPS only
+      - "${HTTPS_PORT:-443}:8443"   # the real entry point
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/certs:/etc/nginx/certs:ro    # fullchain.pem + privkey.pem (nginx refuses to start without them, on purpose)
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/nginx-health | grep -q ok"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      - api
+
+  worker:                       # judges submissions; no ports, so it can be scaled freely (WORKER_REPLICAS, default 2)
+    <<: *app
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+    environment:
+      <<: *app-env
+      ROLE: worker
+      METRICS_PORT: 9100
+    healthcheck:
+      disable: true
+
+  scheduler:                    # contest lifecycle + housekeeping; run exactly one
+    <<: *app
+    environment:
+      <<: *app-env
+      ROLE: scheduler
+    healthcheck:
+      disable: true
+
+  app-db:
+    image: postgres:16.2
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sodak
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?run node scripts/init-secrets.js first}
+      POSTGRES_DB: sodak
+    # max_connections must cover (api replicas x pool) + (worker replicas x pool) + scheduler + jobs; every app process verifies this at start-up
+    command: ["postgres", "-c", "max_connections=${PG_MAX_CONNECTIONS:-200}"]
+    volumes:
+      - app-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sodak -d sodak"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app-redis:                    # shared rate limits, Run admission permits, Judge0 slots and the leaderboard cache (all keys expire; nothing here is precious)
+    image: redis:7.2.4
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${APP_REDIS_PASSWORD:?run node scripts/init-secrets.js first}", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    environment:
+      REDISCLI_AUTH: ${APP_REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  db-backup:                    # logical backup every BACKUP_INTERVAL_SECONDS, each one restored into a scratch database and verified
+    image: postgres:16.2
+    restart: unless-stopped
+    entrypoint: ["bash", "/app/scripts/backup-loop.sh"]
+    environment:
+      DATABASE_URL: postgres://sodak:${APP_DB_PASSWORD:?run node scripts/init-secrets.js first}@app-db:5432/sodak
+      RESTORE_ADMIN_URL: postgres://sodak:${APP_DB_PASSWORD}@app-db:5432/postgres
+      BACKUP_DIR: /backups
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-21600}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./db/migrations:/app/db/migrations:ro
+      - backups:/backups               # copy this volume OFF the server too (see README, Backups): a backup on the same disk is not disaster recovery
+    healthcheck:
+      test: ["CMD-SHELL", "sh /app/scripts/backup-health.sh"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 15m
+    depends_on:
+      app-db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  judge0-server:
+    <<: *judge0
+    ports:
+      - "127.0.0.1:2358:2358"   # reachable from this machine only (for local development), never from the internet
+  judge0-workers:
+    <<: *judge0
+    command: ["./scripts/workers"]
+  judge0-db:
+    image: postgres:16.2
+    env_file: ./judge0/judge0.conf
+    restart: unless-stopped
+    volumes:
+      - judge0-data:/var/lib/postgresql/data/
+  judge0-redis:
+    image: redis:7.2.4
+    command: ["bash", "-c", 'docker-entrypoint.sh --appendonly no --requirepass "$$REDIS_PASSWORD"']
+    env_file: ./judge0/judge0.conf
+    restart: unless-stopped
+
+volumes:
+  app-data:
+  backups:
+  judge0-data:

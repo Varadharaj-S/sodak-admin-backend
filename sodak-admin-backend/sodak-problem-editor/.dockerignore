@@ -1,0 +1,9 @@
+node_modules
+.data
+.env
+judge0/judge0.conf
+test
+test-support
+.git
+deploy/certs
+backups

@@ -1,0 +1,52 @@
+{
+  "name": "sodak-problem-editor",
+  "version": "1.0.0",
+  "description": "Sodak candidate side: problem catalog, problem view and code editor (Node.js + Express)",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "judge0:init": "node scripts/init-secrets.js",
+    "judge0:up": "docker compose up -d judge0-server judge0-workers",
+    "judge0:down": "docker compose down",
+    "judge0:logs": "docker compose logs -f judge0-server judge0-workers",
+    "test": "node --test",
+    "setup": "node scripts/setup-judge0.js",
+    "init": "node scripts/init-secrets.js",
+    "deploy": "docker compose up -d --build",
+    "start:api": "ROLE=api node src/server.js",
+    "start:worker": "ROLE=worker node src/server.js",
+    "start:scheduler": "ROLE=scheduler node src/server.js",
+    "loadtest:prepare": "node scripts/prepare-loadtest.mjs",
+    "migrate": "node scripts/migrate.js up",
+    "migrate:status": "node scripts/migrate.js status",
+    "migrate:verify": "node scripts/migrate.js verify",
+    "check:syntax": "node scripts/check-syntax.mjs",
+    "check:deploy": "node scripts/check-deploy-security.mjs",
+    "audit:prod": "npm audit --omit=dev"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "compression": "^1.8.2",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "ioredis": "^6.2.0",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "prom-client": "^15.1.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "yaml": "^2.9.1"
+  }
+}

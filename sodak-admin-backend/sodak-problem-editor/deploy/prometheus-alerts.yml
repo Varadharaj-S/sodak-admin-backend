@@ -1,0 +1,81 @@
+# Prometheus alert rules for the signals that precede a failed contest. Scrape every API and worker process's /metrics
+# (Authorization: Bearer $METRICS_TOKEN; workers need METRICS_PORT) and load this file with rule_files.
+# Thresholds are starting points: tune them with the numbers from scripts/judge0-capacity.mjs and your load test.
+groups:
+  - name: sodak-judging
+    rules:
+      - alert: SubmissionsWaitingTooLong
+        expr: max(submission_queue_oldest_age_seconds) > 30
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "The oldest waiting submission has been queued for more than 30 s: judging cannot keep up"
+          action: "Add workers (WORKER_REPLICAS) and check judge0_slots_in_use against judge0_slots_limit; if slots are full, Judge0 itself needs more workers."
+      - alert: SubmissionQueueDeep
+        expr: max(submission_queue_depth) > 1000
+        for: 3m
+        labels: { severity: warn }
+        annotations: { summary: "More than 1000 submissions are waiting" }
+      - alert: SubmissionsBeingShed
+        expr: sum(increase(submission_backpressure_rejected_total[5m])) > 0
+        for: 0m
+        labels: { severity: page }
+        annotations: { summary: "Candidates are receiving 503 'judging is very busy': the queue passed its shed limit" }
+      - alert: Judge0CapacitySaturated
+        expr: max(judge0_slots_in_use{scope="global"}) / max(judge0_slots_limit{scope="global"}) > 0.9
+        for: 5m
+        labels: { severity: warn }
+        annotations: { summary: "Judge0 execution slots have been over 90% used for 5 minutes" }
+      - alert: BatchesWaitingForJudge0Slot
+        expr: sum(judge0_slots_waiting) > 20
+        for: 2m
+        labels: { severity: warn }
+        annotations: { summary: "Many batches are waiting for a Judge0 slot: raise JUDGE0_GLOBAL_MAX_BATCHES only if Judge0 has spare CPU" }
+      - alert: RunsRefusedForCapacity
+        expr: sum(rate(run_admission_rejected_total{reason=~"capacity|degraded"}[5m])) > 1
+        for: 3m
+        labels: { severity: warn }
+        annotations: { summary: "Interactive Runs are being refused because execution capacity is busy" }
+      - alert: WorkerLeasesBeingLost
+        expr: sum(increase(worker_lease_events_total{event=~"lost|self_fenced|expired_failed"}[10m])) > 0
+        for: 0m
+        labels: { severity: warn }
+        annotations: { summary: "Workers are losing job leases (slow database or crashing workers)" }
+  - name: sodak-platform
+    rules:
+      - alert: RedisUnreachable
+        expr: min(redis_up) == 0
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "Redis is unreachable: every replica runs STRICT local limits (safe, but capacity is reduced and limits are per replica)"
+      - alert: RedisCircuitBreakerOpen
+        expr: max(redis_breaker_state) >= 1
+        for: 1m
+        labels: { severity: page }
+        annotations: { summary: "The Redis circuit breaker is open or probing: Redis is timing out or rejecting commands although it may still look connected" }
+      - alert: Judge0CapacityLeasesLost
+        expr: sum(increase(judge0_lease_events_total{event=~"lost|expired|renew_zero"}[10m])) > 0
+        for: 0m
+        labels: { severity: warn }
+        annotations: { summary: "A Judge0 capacity reservation was lost while a batch was running (renewal failed or the lease vanished); the batch was aborted and retried" }
+      - alert: DatabasePoolWaiting
+        expr: max(db_pool_connections{state="waiting"}) > 0
+        for: 2m
+        labels: { severity: warn }
+        annotations: { summary: "Requests are queueing for a database connection: pool exhausted" }
+      - alert: DatabaseConnectionsNearLimit
+        expr: sum(db_server_connections) / max(db_server_max_connections) > 0.8
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "PostgreSQL is using more than 80% of max_connections" }
+      - alert: ApiErrorRateHigh
+        expr: sum(rate(http_request_duration_seconds_count{status=~"5.."}[5m])) / sum(rate(http_request_duration_seconds_count[5m])) > 0.01
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "More than 1% of API responses are 5xx" }
+      - alert: ApiSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{route!~".*submissions/:submissionId"}[5m]))) > 2
+        for: 5m
+        labels: { severity: warn }
+        annotations: { summary: "API p95 latency above 2 s (long-poll status requests excluded)" }

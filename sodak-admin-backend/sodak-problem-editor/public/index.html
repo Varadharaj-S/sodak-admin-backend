@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Problems · Sodak</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <header class="site-header" id="site-header"></header>
+  <main class="page">
+    <div class="page-head">
+      <h1>Problems</h1>
+      <span class="count" id="count" aria-live="polite"></span>
+    </div>
+    <div class="filters">
+      <input class="field search" id="search" type="search" placeholder="Search by title" aria-label="Search problems">
+      <div class="seg" id="difficulty" role="group" aria-label="Difficulty">
+        <button type="button" data-value="" aria-pressed="true">All</button>
+        <button type="button" data-value="EASY" aria-pressed="false">Easy</button>
+        <button type="button" data-value="MEDIUM" aria-pressed="false">Medium</button>
+        <button type="button" data-value="HARD" aria-pressed="false">Hard</button>
+      </div>
+      <select class="field" id="tag" aria-label="Topic"><option value="">All topics</option></select>
+      <select class="field" id="company" aria-label="Company"><option value="">All companies</option></select>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="more" id="more" hidden><button class="btn" id="more-btn" type="button">Show more problems</button></div>
+  </main>
+  <script type="module" src="/js/list.js"></script>
+</body>
+</html>

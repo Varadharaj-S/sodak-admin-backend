@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Sodak</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <header class="site-header" id="site-header"></header>
+  <main class="auth">
+    <h1 id="title">Sign in</h1>
+    <p class="sub" id="sub"></p>
+    <form id="form" novalidate>
+      <div class="two" id="names" hidden>
+        <label>First name <input class="field" name="firstName" autocomplete="given-name"></label>
+        <label>Last name <input class="field" name="lastName" autocomplete="family-name"></label>
+      </div>
+      <label>Email <input class="field" name="email" type="email" autocomplete="email" required></label>
+      <label>Password <input class="field" id="password" name="password" type="password" required></label>
+      <p class="notice bad" id="error" role="alert" hidden></p>
+      <button class="btn primary" id="submit" type="submit">Sign in</button>
+    </form>
+    <p class="switch"><span id="switch-text"></span> <button type="button" id="switch"></button></p>
+  </main>
+  <script type="module" src="/js/login.js"></script>
+</body>
+</html>

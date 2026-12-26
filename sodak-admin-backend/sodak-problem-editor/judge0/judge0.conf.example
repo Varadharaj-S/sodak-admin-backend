@@ -1,0 +1,14 @@
+# Copy to judge0.conf (npm run judge0:init does it for you and fills the secrets).
+REDIS_HOST=judge0-redis
+REDIS_PORT=6379
+REDIS_PASSWORD=__REDIS_PASSWORD__
+
+POSTGRES_HOST=judge0-db
+POSTGRES_PORT=5432
+POSTGRES_DB=postgres
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=__POSTGRES_PASSWORD__
+
+# Only requests carrying this token are accepted (our app sends it as X-Auth-Token).
+AUTHN_HEADER=X-Auth-Token
+AUTHN_TOKEN=__AUTHN_TOKEN__
