@@ -34,7 +34,6 @@ function listFilters(req, extra = {}) {
     status, q,
     regionId: intQuery(req.query, 'regionId'),
     includeDeleted: req.query.includeDeleted === 'true',
-    // "unassigned" (students that belong to no region yet) is the super admin's work queue
     unassigned: isSuperAdmin(req.user) && req.query.unassigned === 'true',
     ...extra,
   };

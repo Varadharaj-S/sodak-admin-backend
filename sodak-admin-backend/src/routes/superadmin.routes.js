@@ -68,6 +68,22 @@ router.get('/admins/:adminId/users', asyncHandler(async (req, res) => {
     paging(req.query)));
 }));
 
+/* ----------------------- Students (read-only) ----------------------- */
+
+const STATUSES = ['ACTIVE', 'DISABLED', 'PENDING'];
+
+router.get('/students', asyncHandler(async (req, res) => {
+  const { status, q } = req.query;
+  if (status && !STATUSES.includes(status)) throw ApiError.badRequest(`status must be one of ${STATUSES.join(', ')}`);
+  res.json(await directory.listStudents({
+    adminId: intQuery(req.query, 'adminId'),
+    status, q,
+    regionId: intQuery(req.query, 'regionId'),
+    includeDeleted: req.query.includeDeleted === 'true',
+    unassigned: req.query.unassigned === 'true',
+  }, paging(req.query)));
+}));
+
 /* ------------------------------ Authors ------------------------------ */
 
 router.post('/authors/:userId', validate(authorSchema), asyncHandler(async (req, res) => {

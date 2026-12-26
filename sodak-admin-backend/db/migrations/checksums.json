@@ -1,0 +1,7 @@
+{
+  "001_sodak_platform_v2_schema.sql": "4db112a3467db9b4511523d54abcaa713282ddd225a1e1ba973f9c911679e5eb",
+  "002_roles_regions_superadmin_singleton.sql": "cb8291d828cf03aff2b61c83eef87dfa4f340c57a00e85dcdacb8a69735db04c",
+  "003_refresh_token_families.sql": "a5c8eec673c04ff48454fb4876ac52882703d6641f1fba251ba21a3f6a2a4841",
+  "004_session_versioning.sql": "dcd7c9645abb233d3a20e35f677d889eb6ce8f0808f55b06aaea169214a8f5bb",
+  "005_audit_log_tamper_protection.sql": "f8f3b918ca7f6b3b149f0ab161e8e72dbf12f43139f0c4c173181a73cbf5eda2"
+}

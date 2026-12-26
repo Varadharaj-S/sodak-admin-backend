@@ -1,7 +1,106 @@
 // Integration test: runs the real app against a real PostgreSQL database.
 // Needs TEST_DATABASE_URL (a throw-away database - its public schema is DROPPED and re-created).
-process.env.NODE_ENV = 'test';
-process.env.DATABASE_URL = process.env.TEST_DATABASE_URL || 'postgres://postgres@localhost:5432/sodak_test';
+// Safety: requires explicit opt-in via ALLOW_DESTRUCTIVE_TEST_DB, TEST_DATABASE_NAME, TEST_DATABASE_HOST, TEST_DATABASE_PORT, TEST_DATABASE_USER.
+
+if (process.env.NODE_ENV !== 'test') {
+  console.error('FATAL: Integration tests require NODE_ENV=test. Refusing to run.');
+  process.exit(1);
+}
+
+if (!process.env.TEST_DATABASE_URL) {
+  console.error(
+    'FATAL: TEST_DATABASE_URL is required. This suite drops and recreates the public schema.\n' +
+    'Set TEST_DATABASE_URL to a disposable test database. Example:\n' +
+    '  TEST_DATABASE_URL=postgres://postgres:pass@localhost:5432/sodak_test'
+  );
+  process.exit(1);
+}
+
+if (process.env.ALLOW_DESTRUCTIVE_TEST_DB !== 'true') {
+  console.error(
+    'FATAL: ALLOW_DESTRUCTIVE_TEST_DB=true is required.\n' +
+    'This suite performs DROP SCHEMA public CASCADE. Set the variable to confirm you authorise destructive operations.'
+  );
+  process.exit(1);
+}
+
+if (!process.env.TEST_DATABASE_NAME) {
+  console.error('FATAL: TEST_DATABASE_NAME is required (e.g. TEST_DATABASE_NAME=sodak_test). Must match the database in TEST_DATABASE_URL.');
+  process.exit(1);
+}
+
+if (!process.env.TEST_DATABASE_HOST) {
+  console.error('FATAL: TEST_DATABASE_HOST is required (e.g. TEST_DATABASE_HOST=localhost). Must match the host in TEST_DATABASE_URL.');
+  process.exit(1);
+}
+
+if (!process.env.TEST_DATABASE_PORT) {
+  console.error('FATAL: TEST_DATABASE_PORT is required (e.g. TEST_DATABASE_PORT=5432). Must match the port in TEST_DATABASE_URL.');
+  process.exit(1);
+}
+
+if (!process.env.TEST_DATABASE_USER) {
+  console.error('FATAL: TEST_DATABASE_USER is required (e.g. TEST_DATABASE_USER=postgres). Must match the user in TEST_DATABASE_URL.');
+  process.exit(1);
+}
+
+const FORBIDDEN_DB_NAMES = ['sodak', 'sodak_production', 'sodak_prod', 'production', 'prod', 'postgres', 'defaultdb', 'main', 'master', 'live', 'staging', 'stage'];
+const FORBIDDEN_HOSTS = ['production', 'prod'];
+const APPROVED_DB = process.env.TEST_DATABASE_NAME.toLowerCase();
+const APPROVED_HOST = process.env.TEST_DATABASE_HOST.toLowerCase();
+const APPROVED_PORT = Number(process.env.TEST_DATABASE_PORT);
+const APPROVED_USER = process.env.TEST_DATABASE_USER.toLowerCase();
+
+if (FORBIDDEN_DB_NAMES.includes(APPROVED_DB)) {
+  console.error(`FATAL: TEST_DATABASE_NAME "${APPROVED_DB}" is a production-like name. Refusing to run.`);
+  process.exit(1);
+}
+if (FORBIDDEN_HOSTS.some((h) => APPROVED_HOST.includes(h))) {
+  console.error(`FATAL: TEST_DATABASE_HOST "${APPROVED_HOST}" looks like a production host. Refusing to run.`);
+  process.exit(1);
+}
+if (!Number.isInteger(APPROVED_PORT) || APPROVED_PORT < 1 || APPROVED_PORT > 65535) {
+  console.error(`FATAL: TEST_DATABASE_PORT must be a valid port number (1-65535). Got: ${process.env.TEST_DATABASE_PORT}`);
+  process.exit(1);
+}
+
+try {
+  const dbUrl = new URL(process.env.TEST_DATABASE_URL);
+  const dbName = dbUrl.pathname.replace(/^\//, '').toLowerCase();
+  const dbHost = dbUrl.hostname.toLowerCase();
+  const dbPort = Number(dbUrl.port || 5432);
+  const dbUser = (dbUrl.username || '').toLowerCase();
+  if (FORBIDDEN_DB_NAMES.includes(dbName)) {
+    console.error(`FATAL: TEST_DATABASE_URL points to database "${dbName}" which looks like a production database. Refusing to run.`);
+    process.exit(1);
+  }
+  if (FORBIDDEN_HOSTS.some((h) => dbHost.includes(h))) {
+    console.error(`FATAL: TEST_DATABASE_URL host "${dbHost}" looks like a production host. Refusing to run.`);
+    process.exit(1);
+  }
+  if (dbName !== APPROVED_DB) {
+    console.error(`FATAL: TEST_DATABASE_URL database "${dbName}" does not match TEST_DATABASE_NAME "${APPROVED_DB}".`);
+    process.exit(1);
+  }
+  if (dbHost !== APPROVED_HOST) {
+    console.error(`FATAL: TEST_DATABASE_URL host "${dbHost}" does not match TEST_DATABASE_HOST "${APPROVED_HOST}".`);
+    process.exit(1);
+  }
+  if (dbPort !== APPROVED_PORT) {
+    console.error(`FATAL: TEST_DATABASE_URL port "${dbPort}" does not match TEST_DATABASE_PORT "${APPROVED_PORT}".`);
+    process.exit(1);
+  }
+  if (dbUser !== APPROVED_USER) {
+    console.error(`FATAL: TEST_DATABASE_URL user "${dbUser}" does not match TEST_DATABASE_USER "${APPROVED_USER}".`);
+    process.exit(1);
+  }
+  console.log(`Integration tests targeting approved disposable database: ${dbName} on ${dbHost}:${dbPort} (user=${dbUser})`);
+} catch {
+  console.error('FATAL: TEST_DATABASE_URL is not a valid URL.');
+  process.exit(1);
+}
+
+process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 process.env.JWT_SECRET = 'test-secret-test-secret-test-secret-123';
 process.env.BCRYPT_ROUNDS = '4';
 process.env.SUPERADMIN_EMAIL = 'root@sodak.test';
@@ -13,6 +112,7 @@ const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const bcrypt = require('bcryptjs');
 
+const { normalizeIP, resolveHostToIPs } = require('../../src/utils/dbHostVerify');
 const { pool, query, withTx } = require('../../src/config/db');
 const { createApp } = require('../../src/app');
 const { registerListeners } = require('../../src/services/eventBus');
@@ -49,6 +149,50 @@ async function registerStudent(email, first, cityId) {
 }
 
 before(async () => {
+  const info = await pool.query(
+    'SELECT current_database() AS db, current_user AS usr, inet_server_addr() AS host, inet_server_port() AS port');
+  const { db, usr, host, port } = info.rows[0];
+
+  // Unix socket connections carry no server IP — reject them explicitly.
+  if (host === null) {
+    throw new Error(
+      'FATAL: PostgreSQL is connected via a Unix socket (inet_server_addr() is NULL). ' +
+      'Integration tests require a TCP connection with an explicit host.'
+    );
+  }
+
+  const actualDb = db.toLowerCase();
+  const actualIp = normalizeIP(host);
+  const actualPort = Number(port || 5432);
+  const actualUser = (usr || '').toLowerCase();
+
+  if (FORBIDDEN_DB_NAMES.includes(actualDb)) {
+    throw new Error(`FATAL: Connected to database "${db}" which looks like a production database. Aborting before any destructive operation.`);
+  }
+  if (actualDb !== APPROVED_DB) {
+    throw new Error(`FATAL: Connected database "${db}" does not match approved TEST_DATABASE_NAME "${APPROVED_DB}". Aborting.`);
+  }
+  if (actualPort !== APPROVED_PORT) {
+    throw new Error(`FATAL: Connected port "${actualPort}" does not match approved TEST_DATABASE_PORT "${APPROVED_PORT}". Aborting.`);
+  }
+  if (actualUser !== APPROVED_USER) {
+    throw new Error(`FATAL: Connected user "${actualUser}" does not match approved TEST_DATABASE_USER "${APPROVED_USER}". Aborting.`);
+  }
+
+  // Resolve the approved hostname to its IP set, then verify the actual server IP is in it.
+  const approvedIPs = await resolveHostToIPs(APPROVED_HOST);
+  if (FORBIDDEN_HOSTS.some((h) => approvedIPs.some((ip) => ip.includes(h)))) {
+    throw new Error(`FATAL: Approved host "${APPROVED_HOST}" resolves to production-like IPs. Aborting.`);
+  }
+  if (!approvedIPs.includes(actualIp)) {
+    throw new Error(
+      `FATAL: Connected server IP "${actualIp}" is not in the approved set [${approvedIPs.join(', ')}] ` +
+      `for TEST_DATABASE_HOST "${APPROVED_HOST}". Aborting.`
+    );
+  }
+
+  console.log(`Verified connected database: ${db} (user=${usr}, server=${actualIp}:${actualPort}, approved IPs=[${approvedIPs.join(', ')}]) — matches approved config`);
+
   await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   execFileSync('node', [path.join(__dirname, '..', '..', 'scripts', 'migrate.js')], { env: process.env, stdio: 'pipe' });
   registerListeners();
@@ -129,10 +273,12 @@ test('students are placed in a region by city and each admin sees only their own
   const pending = await api('GET', '/api/v1/admin/users/pending', { token: T.ad2 });
   assert.deepEqual(pending.data.content.map((u) => u.email), ['s3@stu.test']);
 
-  // super admin sees everyone, and the unassigned queue
+  // super admin has global oversight — sees everyone (architecture v2.0)
   assert.equal((await api('GET', '/api/v1/admin/users', { token: T.sa })).data.totalElements, 4);
   const un = await api('GET', '/api/v1/admin/users?unassigned=true', { token: T.sa });
   assert.deepEqual(un.data.content.map((u) => u.email), ['s4@stu.test']);
+  // super admin can also view via the dedicated superadmin students endpoint
+  assert.equal((await api('GET', '/api/v1/superadmin/students', { token: T.sa })).data.totalElements, 4);
   // an admin cannot use the unassigned / adminId switches to widen their view
   assert.equal((await api('GET', '/api/v1/admin/users?unassigned=true', { token: T.ad1 })).data.totalElements, 2);
   assert.equal((await api('GET', `/api/v1/admin/users?adminId=${T.a2}`, { token: T.ad1 })).data.totalElements, 2);
@@ -168,6 +314,7 @@ test('admin approves / rejects only inside their region, with notifications and 
 test('role walls: admins cannot reach super admin routes, change regions, or touch other admins', async () => {
   assert.equal((await api('GET', '/api/v1/superadmin/admins', { token: T.ad1 })).status, 403);
   assert.equal((await api('POST', '/api/v1/superadmin/regions', { token: T.ad1, body: { code: 'XX', name: 'Nope' } })).status, 403);
+  assert.equal((await api('GET', '/api/v1/superadmin/students', { token: T.ad1 })).status, 403);
   assert.equal((await api('POST', `/api/v1/admin/users/${T.s1}`, { token: T.ad1, body: { regionId: T.blr } })).status, 403);
   assert.equal((await api('DELETE', `/api/v1/admin/users/${T.s1}?removeFromRegion=true`, { token: T.ad1 })).status, 403);
   assert.equal((await api('POST', `/api/v1/admin/users/${T.a2}/approve`, { token: T.ad1 })).status, 403); // another admin
@@ -481,4 +628,49 @@ test('audit_logs are immutable: UPDATE and DELETE are blocked by trigger', async
       query('DELETE FROM audit_logs WHERE log_id = $1', [logs.rows[0].log_id]),
       /immutable/, 'DELETE on audit_logs must be rejected');
   }
+});
+
+/* ======================= Phase 3: RBAC hierarchy ======================= */
+
+test('RBAC: cross-region IDOR — admin is cohort-scoped, SA has global access (architecture v2.0)', async () => {
+  // Re-assign admin1 for this test: give them CHN back
+  await api('PUT', `/api/v1/superadmin/regions/${T.chn}/admin/${T.a1}`, { token: T.sa });
+  const a1Tok = await login('admin1@sodak.test', 'AdminPass#12345');
+
+  // admin1 cannot approve s3 (admin2's region) — cohort isolation
+  const approve = await api('POST', `/api/v1/admin/users/${T.s3}/approve`, { token: a1Tok });
+  assert.equal(approve.status, 404, 'cross-region approve must be 404 (no probing)');
+
+  // admin1 cannot disable s3
+  const dis = await api('DELETE', `/api/v1/admin/users/${T.s3}`, { token: a1Tok });
+  assert.equal(dis.status, 404, 'cross-region disable must be 404');
+
+  // admin1 cannot grant access to s3
+  if (T.track) {
+    const grant = await api('POST', `/api/v1/admin/users/${T.s3}/access/tracks/${T.track}`, { token: a1Tok });
+    assert.equal(grant.status, 404, 'cross-region access grant must be 404');
+  }
+
+  // but super admin CAN access any student globally (architecture v2.0)
+  const saApprove = await api('POST', `/api/v1/admin/users/${T.s3}/approve`, { token: T.sa });
+  assert.ok([200, 409].includes(saApprove.status), 'SA has global student access — no cohort restriction');
+});
+
+test('RBAC: forged region/role in request body is ignored — the server derives identity from the token', async () => {
+  const a1Tok = await login('admin1@sodak.test', 'AdminPass#12345');
+  // even if admin sends adminId of another admin, they only see their own students
+  const mine = await api('GET', `/api/v1/admin/users?adminId=${T.a2}`, { token: a1Tok });
+  const ownStudents = await api('GET', '/api/v1/admin/users', { token: a1Tok });
+  assert.equal(mine.data.totalElements, ownStudents.data.totalElements, 'adminId parameter is ignored for non-SA');
+});
+
+test('RBAC: Super Admin global student view via /superadmin/students works correctly', async () => {
+  const all = await api('GET', '/api/v1/superadmin/students', { token: T.sa });
+  assert.ok(all.data.totalElements > 0, 'SA can view all students via superadmin endpoint');
+  // filter by region
+  const byRegion = await api('GET', `/api/v1/superadmin/students?regionId=${T.chn}`, { token: T.sa });
+  assert.ok(byRegion.data.totalElements > 0);
+  assert.ok(byRegion.data.totalElements <= all.data.totalElements);
+  // admin cannot access superadmin students endpoint
+  assert.equal((await api('GET', '/api/v1/superadmin/students', { token: T.ad2 })).status, 403);
 });

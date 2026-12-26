@@ -1,43 +1,206 @@
 // Login load test: seeds N throw-away students, logs them all in against a RUNNING server, reports latency, cleans up.
-//   node scripts/load-test-login.js --users=1000 --concurrency=1000
-//   --concurrency=1000 means everybody logs in at the same instant (worst case burst); use 100 for a steadier load.
-//   --keep=true leaves the seeded users in the database.
+//   LOAD_TEST_ALLOW_DESTRUCTIVE=true node scripts/load-test-login.js --users=1000 --concurrency=1000
 require('dotenv').config();
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { Pool } = require('pg');
+const { normalizeIP, resolveHostToIPs } = require('../src/utils/dbHostVerify');
 
 const args = Object.fromEntries(process.argv.slice(2).map((a) => a.replace(/^--/, '').split('=')));
+
+const MAX_USERS = 10_000;
+const MAX_CONCURRENCY = 2000;
 const USERS = Number(args.users || 1000);
-const CONC = Math.min(Number(args.concurrency || USERS), USERS);
+const CONC_RAW = Number(args.concurrency || USERS);
 const BASE = args.base || `http://localhost:${process.env.PORT || 8080}`;
 const ROUNDS = Number(process.env.BCRYPT_ROUNDS || 12);
 const PASSWORD = 'LoadTest#12345';
 const KEEP = args.keep === 'true';
-const emailOf = (i) => `loadtest${i}@load.test`;
+
+if (!Number.isFinite(USERS) || USERS < 1 || USERS > MAX_USERS || !Number.isInteger(USERS)) {
+  console.error(`FATAL: --users must be an integer between 1 and ${MAX_USERS}. Got: ${args.users}`);
+  process.exit(1);
+}
+const CONC = Math.min(Math.max(1, CONC_RAW), USERS, MAX_CONCURRENCY);
+if (!Number.isFinite(CONC_RAW) || CONC_RAW < 1 || !Number.isInteger(CONC_RAW)) {
+  console.error(`FATAL: --concurrency must be a positive integer. Got: ${args.concurrency}`);
+  process.exit(1);
+}
+if (!Number.isFinite(ROUNDS) || ROUNDS < 4 || ROUNDS > 31 || !Number.isInteger(ROUNDS)) {
+  console.error(`FATAL: BCRYPT_ROUNDS must be an integer between 4 and 31. Got: ${process.env.BCRYPT_ROUNDS}`);
+  process.exit(1);
+}
+
+if (process.env.LOAD_TEST_ALLOW_DESTRUCTIVE !== 'true') {
+  console.error(
+    'FATAL: Load test creates and deletes database records.\n' +
+    'Set LOAD_TEST_ALLOW_DESTRUCTIVE=true to confirm you understand this is a destructive operation.'
+  );
+  process.exit(1);
+}
+
+const dbUrl = process.env.LOAD_TEST_DATABASE_URL;
+if (!dbUrl) {
+  console.error('FATAL: LOAD_TEST_DATABASE_URL is required. Do not use DATABASE_URL — the load test must use a dedicated URL.');
+  process.exit(1);
+}
+
+if (!process.env.LOAD_TEST_DATABASE_NAME) {
+  console.error('FATAL: LOAD_TEST_DATABASE_NAME is required (e.g. LOAD_TEST_DATABASE_NAME=sodak_loadtest). Must match the database in LOAD_TEST_DATABASE_URL.');
+  process.exit(1);
+}
+if (!process.env.LOAD_TEST_DATABASE_HOST) {
+  console.error('FATAL: LOAD_TEST_DATABASE_HOST is required (e.g. LOAD_TEST_DATABASE_HOST=localhost). Must match the host in LOAD_TEST_DATABASE_URL.');
+  process.exit(1);
+}
+if (!process.env.LOAD_TEST_DATABASE_PORT) {
+  console.error('FATAL: LOAD_TEST_DATABASE_PORT is required (e.g. LOAD_TEST_DATABASE_PORT=5432). Must match the port in LOAD_TEST_DATABASE_URL.');
+  process.exit(1);
+}
+if (!process.env.LOAD_TEST_DATABASE_USER) {
+  console.error('FATAL: LOAD_TEST_DATABASE_USER is required (e.g. LOAD_TEST_DATABASE_USER=test_user). Must match the user in LOAD_TEST_DATABASE_URL.');
+  process.exit(1);
+}
+
+const FORBIDDEN_DB_NAMES = ['sodak', 'sodak_production', 'sodak_prod', 'production', 'prod', 'postgres', 'defaultdb', 'main', 'master', 'live', 'staging', 'stage'];
+const FORBIDDEN_HOSTS = ['production', 'prod'];
+const APPROVED_DB = process.env.LOAD_TEST_DATABASE_NAME.toLowerCase();
+const APPROVED_HOST = process.env.LOAD_TEST_DATABASE_HOST.toLowerCase();
+const APPROVED_PORT = Number(process.env.LOAD_TEST_DATABASE_PORT);
+const APPROVED_USER = process.env.LOAD_TEST_DATABASE_USER.toLowerCase();
+
+if (FORBIDDEN_DB_NAMES.includes(APPROVED_DB)) {
+  console.error(`FATAL: LOAD_TEST_DATABASE_NAME "${APPROVED_DB}" is a production-like name. Refusing to run.`);
+  process.exit(1);
+}
+if (FORBIDDEN_HOSTS.some((h) => APPROVED_HOST.includes(h))) {
+  console.error(`FATAL: LOAD_TEST_DATABASE_HOST "${APPROVED_HOST}" looks like a production host. Refusing to run.`);
+  process.exit(1);
+}
+if (!Number.isInteger(APPROVED_PORT) || APPROVED_PORT < 1 || APPROVED_PORT > 65535) {
+  console.error(`FATAL: LOAD_TEST_DATABASE_PORT must be a valid port number (1-65535). Got: ${process.env.LOAD_TEST_DATABASE_PORT}`);
+  process.exit(1);
+}
+
+try {
+  const parsed = new URL(dbUrl);
+  const dbName = parsed.pathname.replace(/^\//, '').toLowerCase();
+  const dbHost = parsed.hostname.toLowerCase();
+  const dbPort = Number(parsed.port || 5432);
+  if (FORBIDDEN_DB_NAMES.includes(dbName)) {
+    console.error(`FATAL: LOAD_TEST_DATABASE_URL points to database "${dbName}" which looks like a production database. Refusing to run.`);
+    process.exit(1);
+  }
+  if (FORBIDDEN_HOSTS.some((h) => dbHost.includes(h))) {
+    console.error(`FATAL: LOAD_TEST_DATABASE_URL host "${dbHost}" looks like a production host. Refusing to run.`);
+    process.exit(1);
+  }
+  if (dbName !== APPROVED_DB) {
+    console.error(`FATAL: LOAD_TEST_DATABASE_URL database "${dbName}" does not match LOAD_TEST_DATABASE_NAME "${APPROVED_DB}".`);
+    process.exit(1);
+  }
+  if (dbHost !== APPROVED_HOST) {
+    console.error(`FATAL: LOAD_TEST_DATABASE_URL host "${dbHost}" does not match LOAD_TEST_DATABASE_HOST "${APPROVED_HOST}".`);
+    process.exit(1);
+  }
+  if (dbPort !== APPROVED_PORT) {
+    console.error(`FATAL: LOAD_TEST_DATABASE_URL port "${dbPort}" does not match LOAD_TEST_DATABASE_PORT "${APPROVED_PORT}".`);
+    process.exit(1);
+  }
+  const dbUser = (parsed.username || '').toLowerCase();
+  if (dbUser !== APPROVED_USER) {
+    console.error(`FATAL: LOAD_TEST_DATABASE_URL user "${dbUser}" does not match LOAD_TEST_DATABASE_USER "${APPROVED_USER}".`);
+    process.exit(1);
+  }
+} catch {
+  console.error('FATAL: LOAD_TEST_DATABASE_URL must be a valid PostgreSQL connection URL (postgres://...).');
+  process.exit(1);
+}
+
+const RUN_ID = crypto.randomBytes(4).toString('hex');
+const emailOf = (i) => `lt_${RUN_ID}_${i}@load.test`;
 
 const pct = (sorted, p) => sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))];
 const fmt = (ms) => `${Math.round(ms)} ms`;
 
+async function verifyDatabase(pool) {
+  const { rows } = await pool.query(
+    'SELECT current_database() AS db, current_user AS usr, inet_server_addr() AS host, inet_server_port() AS port'
+  );
+  const { db, usr, host, port } = rows[0];
+
+  // Unix socket connections have no server IP — reject them explicitly.
+  if (host === null) {
+    throw new Error(
+      'FATAL: PostgreSQL is connected via a Unix socket (inet_server_addr() is NULL). ' +
+      'Load test requires a TCP connection with an explicit host.'
+    );
+  }
+
+  const actualDb = db.toLowerCase();
+  const actualIp = normalizeIP(host);
+  const actualPort = Number(port || 5432);
+  const actualUser = (usr || '').toLowerCase();
+
+  if (actualUser !== APPROVED_USER) {
+    throw new Error(`FATAL: Connected user "${actualUser}" does not match LOAD_TEST_DATABASE_USER "${APPROVED_USER}". Aborting.`);
+  }
+  if (FORBIDDEN_DB_NAMES.includes(actualDb)) {
+    throw new Error(`FATAL: Connected to database "${db}" which is a production-like name. Aborting.`);
+  }
+  if (actualDb !== APPROVED_DB) {
+    throw new Error(`FATAL: Connected database "${db}" does not match LOAD_TEST_DATABASE_NAME "${APPROVED_DB}". Aborting.`);
+  }
+  if (actualPort !== APPROVED_PORT) {
+    throw new Error(`FATAL: Connected port "${actualPort}" does not match LOAD_TEST_DATABASE_PORT "${APPROVED_PORT}". Aborting.`);
+  }
+
+  // Resolve the approved hostname to its IP set, then verify the actual server IP is in it.
+  const approvedIPs = await resolveHostToIPs(APPROVED_HOST);
+  if (FORBIDDEN_HOSTS.some((h) => approvedIPs.some((ip) => ip.includes(h)))) {
+    throw new Error(`FATAL: Approved host "${APPROVED_HOST}" resolves to production-like IPs. Aborting.`);
+  }
+  if (!approvedIPs.includes(actualIp)) {
+    throw new Error(
+      `FATAL: Connected server IP "${actualIp}" is not in the approved set [${approvedIPs.join(', ')}] ` +
+      `for LOAD_TEST_DATABASE_HOST "${APPROVED_HOST}". Aborting.`
+    );
+  }
+
+  console.log(`Verified database: ${db} (user=${usr}, server=${actualIp}:${actualPort}, approved IPs=[${approvedIPs.join(', ')}]) — matches approved config`);
+}
+
 async function seed(pool) {
-  const hash = bcrypt.hashSync(PASSWORD, ROUNDS); // same cost as real users, so the timing is realistic
-  await pool.query(`DELETE FROM refresh_tokens WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE 'loadtest%@load.test')`);
-  await pool.query(`DELETE FROM user_roles WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE 'loadtest%@load.test')`);
-  await pool.query(`DELETE FROM users WHERE email LIKE 'loadtest%@load.test'`);
+  const hash = bcrypt.hashSync(PASSWORD, ROUNDS);
   await pool.query(
     `INSERT INTO users (email, password_hash, account_status)
-     SELECT 'loadtest' || g || '@load.test', $1, 'ACTIVE' FROM generate_series(1, $2::int) g`, [hash, USERS]);
+     SELECT $1 || g || $2, $3, 'ACTIVE' FROM generate_series(1, $4::int) g`,
+    [`lt_${RUN_ID}_`, '@load.test', hash, USERS]);
   await pool.query(
     `INSERT INTO user_roles (user_id, role_id)
-     SELECT u.user_id, r.role_id FROM users u, roles r WHERE u.email LIKE 'loadtest%@load.test' AND r.role_name = 'CANDIDATE'`);
+     SELECT u.user_id, r.role_id FROM users u, roles r WHERE u.email LIKE $1 AND r.role_name = 'CANDIDATE'`,
+    [`lt_${RUN_ID}_%@load.test`]);
 }
 
 async function cleanup(pool) {
-  await pool.query(`DELETE FROM refresh_tokens WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE 'loadtest%@load.test')`);
-  await pool.query(`DELETE FROM user_roles WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE 'loadtest%@load.test')`);
-  await pool.query(`DELETE FROM users WHERE email LIKE 'loadtest%@load.test'`);
+  const pattern = `lt_${RUN_ID}_%@load.test`;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const del1 = await client.query(`DELETE FROM refresh_tokens WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE $1)`, [pattern]);
+    const del2 = await client.query(`DELETE FROM user_roles WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE $1)`, [pattern]);
+    const del3 = await client.query(`DELETE FROM users WHERE email LIKE $1`, [pattern]);
+    await client.query('COMMIT');
+    console.log(`Cleanup [run ${RUN_ID}]: ${del3.rowCount} users, ${del2.rowCount} roles, ${del1.rowCount} tokens deleted`);
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error(`Cleanup FAILED [run ${RUN_ID}]: ${e.message}`);
+    process.exitCode = 2;
+  } finally {
+    client.release();
+  }
 }
 
-/** Run `total` jobs with at most `limit` in flight. */
 async function pool_(total, limit, job) {
   let next = 0;
   await Promise.all(Array.from({ length: limit }, async () => {
@@ -57,26 +220,29 @@ function report(title, lat, failures, wallMs) {
 }
 
 async function main() {
-  const db = new Pool({ connectionString: process.env.DATABASE_URL });
+  console.log(`Load test run: ${RUN_ID} | users: ${USERS} | concurrency: ${CONC} | bcrypt rounds: ${ROUNDS}`);
+  const db = new Pool({ connectionString: dbUrl });
   try {
-    const health = await fetch(`${BASE}/actuator/health`).catch(() => null);
-    if (!health || !health.ok) throw new Error(`Server not reachable at ${BASE}. Start it first with: npm start`);
+    await verifyDatabase(db);
 
-    console.log(`Seeding ${USERS} users (bcrypt cost ${ROUNDS}) ...`);
+    const readyUrl = `${BASE}/actuator/health/ready`;
+    const ready = await fetch(readyUrl).catch(() => null);
+    if (!ready || !ready.ok) throw new Error(`Server readiness check failed at ${readyUrl}. Start the server first with: npm start`);
+    console.log('Server readiness confirmed via /actuator/health/ready');
+
+    console.log(`Seeding ${USERS} users (bcrypt cost ${ROUNDS}, run ${RUN_ID}) ...`);
     await seed(db);
     console.log(`Logging in ${USERS} users, ${CONC} at a time against ${BASE}`);
 
-    // responsiveness probe: while everyone logs in, ping /actuator/health every 200 ms. A blocked event loop shows up here.
     const probe = []; let probing = true;
     const prober = (async () => {
       while (probing) {
         const s0 = performance.now();
-        try { await fetch(`${BASE}/actuator/health`); probe.push(performance.now() - s0); } catch { probe.push(Infinity); }
+        try { await fetch(readyUrl); probe.push(performance.now() - s0); } catch { probe.push(Infinity); }
         await new Promise((r) => setTimeout(r, 200));
       }
     })();
 
-    // phase 1: login
     const tokens = new Array(USERS); const lat = []; const fails = [];
     const t0 = performance.now();
     await pool_(USERS, CONC, async (i) => {
@@ -94,9 +260,8 @@ async function main() {
     report(`LOGIN (${USERS} users, concurrency ${CONC})`, lat, fails, performance.now() - t0);
     probing = false; await prober;
     const ps = probe.filter(Number.isFinite).sort((a, b) => a - b);
-    console.log(`server health ping DURING the login burst: ${ps.length} pings, p50 ${fmt(pct(ps, 50))}, worst ${fmt(ps[ps.length - 1])}  (lower = server stayed responsive)`);
+    console.log(`server readiness ping DURING the login burst: ${ps.length} pings, p50 ${fmt(pct(ps, 50))}, worst ${fmt(ps[ps.length - 1])}  (lower = server stayed responsive)`);
 
-    // phase 2: every logged-in user calls an authenticated endpoint (JWT check + DB role lookup per request)
     const ok = tokens.filter(Boolean);
     const lat2 = []; const fails2 = [];
     const t1 = performance.now();
@@ -114,7 +279,7 @@ async function main() {
     console.log(`\nRESULT: ${pass ? 'PASS - all logins succeeded' : 'FAIL - see failures above'}`);
     process.exitCode = pass ? 0 : 1;
   } finally {
-    if (!KEEP) { await cleanup(db).catch((e) => console.error('cleanup failed:', e.message)); }
+    if (!KEEP) { await cleanup(db); }
     await db.end();
   }
 }

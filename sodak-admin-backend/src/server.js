@@ -6,6 +6,7 @@ const { pool } = require('./config/db');
 const { createApp } = require('./app');
 const { registerListeners } = require('./services/eventBus');
 const { ensureSuperAdmin } = require('./services/bootstrapService');
+const { getRedisClient } = require('./middleware/rateLimiter');
 
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 
@@ -25,6 +26,8 @@ async function main() {
     }, SHUTDOWN_TIMEOUT_MS).unref();
     server.close(async () => {
       clearTimeout(forceTimer);
+      const redis = getRedisClient();
+      if (redis) await redis.quit().catch(() => {});
       await pool.end().catch(() => {});
       process.exit(0);
     });

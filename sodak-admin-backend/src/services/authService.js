@@ -60,9 +60,9 @@ async function refresh(rawToken) {
 
     const { family_id } = lookup.rows[0];
 
-    // Lock ALL rows in the family — concurrent refreshes queue here.
+    // Lock ALL rows in the family in deterministic order — prevents deadlocks.
     await query(
-      'SELECT 1 FROM refresh_tokens WHERE family_id = $1 FOR UPDATE', [family_id], client);
+      'SELECT 1 FROM refresh_tokens WHERE family_id = $1 ORDER BY token_hash FOR UPDATE', [family_id], client);
 
     // Re-read the specific token under the family lock.
     const token = await query(

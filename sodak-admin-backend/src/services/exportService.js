@@ -1,6 +1,7 @@
 const ExcelJS = require('exceljs');
 const { query } = require('../config/db');
 const ApiError = require('../utils/ApiError');
+const env = require('../config/env');
 
 const FORMULA_CHARS = new Set(['=', '+', '-', '@', '\t', '\r', '\n']);
 function sanitizeCell(value) {
@@ -9,7 +10,7 @@ function sanitizeCell(value) {
   return value;
 }
 
-const EXPORT_MAX_ROWS = Number(process.env.EXPORT_MAX_ROWS || 10000);
+const EXPORT_MAX_ROWS = env.exportMaxRows;
 
 /** College-level coding + contest performance workbook (GAP-08: colleges / college_memberships are Core). */
 async function collegePerformanceWorkbook(collegeId) {
@@ -57,7 +58,12 @@ async function collegePerformanceWorkbook(collegeId) {
     ws.addRow(safe);
   });
 
-  return { workbook: wb, collegeName: college.rows[0].college_name, rowCount: rows.length };
+  const truncated = rows.length >= EXPORT_MAX_ROWS;
+  if (truncated) {
+    console.warn(`[export] College ${collegeId} export truncated at ${EXPORT_MAX_ROWS} rows (EXPORT_MAX_ROWS limit)`);
+  }
+
+  return { workbook: wb, collegeName: college.rows[0].college_name, rowCount: rows.length, truncated };
 }
 
 module.exports = { collegePerformanceWorkbook, sanitizeCell };

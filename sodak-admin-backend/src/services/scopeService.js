@@ -10,16 +10,14 @@ async function rolesOf(client, userId) {
 }
 
 /**
- * Second authorisation gate (Proxy pattern, Module F): decides whether THIS admin may act on THIS student.
- *  - SUPERADMIN: any candidate account.
+ * Second authorisation gate (Proxy pattern, Module F): decides whether THIS caller may act on THIS student.
+ *  - SUPERADMIN: any candidate account (architecture v2.0 global oversight).
  *  - ADMIN: only students with an active row in admin_user_assignments, which region membership keeps in sync.
  * Admin / super admin accounts are never valid targets of the student endpoints.
  * Returns the target user row.
  */
 async function assertCanManageStudent(client, actor, targetUserId, { allowDeleted = false } = {}) {
   const { rows } = await query(
-    // FOR UPDATE: lock the student's row until the caller's transaction ends, so two admins (or two clicks)
-    // cannot both pass the status check and both apply approve / reject / disable / grant.
     `SELECT user_id, email, account_status, deleted_at FROM users WHERE user_id = $1 FOR UPDATE`, [targetUserId], client);
   const target = rows[0];
   if (!target || (!allowDeleted && target.deleted_at)) throw ApiError.notFound('User not found');
@@ -35,7 +33,6 @@ async function assertCanManageStudent(client, actor, targetUserId, { allowDelete
     const { rowCount } = await query(
       `SELECT 1 FROM admin_user_assignments WHERE admin_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
       [actor.id, target.user_id], client);
-    // 404 rather than 403 so an admin cannot probe which user ids exist in other regions
     if (!rowCount) throw ApiError.notFound('User not found in your regions');
   }
   return target;

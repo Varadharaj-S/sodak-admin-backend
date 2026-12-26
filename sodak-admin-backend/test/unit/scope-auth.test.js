@@ -48,10 +48,10 @@ test('scope: admin needs an ACTIVE cohort row; otherwise the student looks non-e
   assert.deepEqual(q.params, [10, 50]);
 });
 
-test('scope: super admin skips the cohort lookup', async () => {
+test('scope: super admin has global student access (architecture v2.0)', async () => {
   h.script([[/FROM users WHERE user_id/, h.result([target()])], [/FROM user_roles ur JOIN roles/, h.result([{ role_name: 'CANDIDATE' }])]]);
   await scope.assertCanManageStudent(h.client, SUPER, 50);
-  assert.equal(h.usedSql(/FROM admin_user_assignments/), false);
+  assert.equal(h.usedSql(/FROM admin_user_assignments/), false, 'super admin skips cohort lookup — global oversight');
 });
 
 test('superAdminId throws when the bootstrap has not run', async () => {
@@ -155,7 +155,7 @@ test('refresh: reused token triggers family revocation', async () => {
   const revokeCalled = { value: false };
   h.script([
     [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-123' }])],
-    [/SELECT 1 FROM refresh_tokens WHERE family_id.*FOR UPDATE/, h.result([{}, {}])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*ORDER BY token_hash FOR UPDATE/, h.result([{}, {}])],
     [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
       h.result([{ user_id: 1, revoked_at: new Date(), expires_at: new Date(Date.now() + 86400000) }])],
     [/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/, (sql, params) => {
@@ -172,7 +172,7 @@ test('refresh: reused token triggers family revocation', async () => {
 test('refresh: family revocation commits via return (not throw) so withTx does not rollback', async () => {
   h.script([
     [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-reuse' }])],
-    [/SELECT 1 FROM refresh_tokens WHERE family_id.*FOR UPDATE/, h.result([{}])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*ORDER BY token_hash FOR UPDATE/, h.result([{}])],
     [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
       h.result([{ user_id: 1, revoked_at: new Date(), expires_at: new Date(Date.now() + 86400000) }])],
     [/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/, h.result([], 5)],
@@ -186,7 +186,7 @@ test('refresh: family revocation commits via return (not throw) so withTx does n
 test('refresh: a token whose owner was disabled meanwhile is refused', async () => {
   h.script([
     [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-dis' }])],
-    [/SELECT 1 FROM refresh_tokens WHERE family_id.*FOR UPDATE/, h.result([{}])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*ORDER BY token_hash FOR UPDATE/, h.result([{}])],
     [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
       h.result([{ user_id: 3, revoked_at: null, expires_at: new Date(Date.now() + 86400000) }])],
     [/UPDATE refresh_tokens SET revoked_at.*WHERE token_hash/, h.result([], 1)],
@@ -207,4 +207,75 @@ test('password hashing (regression, found by the 1000-user load test): in-flight
   // the limiter must also survive a failing job and keep serving
   await assert.rejects(passwords.compare(undefined, undefined));
   assert.equal(await passwords.compare('pw', hash), true);
+});
+
+test('logout: revokes the specific refresh token for the user; leaves other tokens intact', async () => {
+  const hash = bcrypt.hashSync('pw', 4);
+  h.script([[/SELECT \* FROM users WHERE email/, h.result([{ user_id: 1, email: 'a@x', password_hash: hash, account_status: 'ACTIVE', deleted_at: null }])],
+            [/FROM user_roles ur JOIN roles/, h.result([{ role_name: 'ADMIN' }])],
+            [/INSERT INTO refresh_tokens/, h.result([])], [/INSERT INTO refresh_tokens/, h.result([])]]);
+  h.script([[/UPDATE refresh_tokens SET revoked_at = NOW\(\)\s+WHERE token_hash = \$1 AND user_id = \$2/, h.result([], 1)]]);
+  await authService.logout(1, 'raw-token-to-revoke-123456789012345678901');
+  const upd = h.calls.find((c) => /UPDATE refresh_tokens SET revoked_at/.test(c.sql) && c.params[1] === 1);
+  assert.ok(upd, 'logout must issue a targeted revocation query');
+  assert.match(upd.sql, /WHERE token_hash = \$1 AND user_id = \$2 AND revoked_at IS NULL/, 'only the matching token is revoked');
+});
+
+test('logoutAll: revokes every active token and bumps session_version to invalidate outstanding JWTs', async () => {
+  h.script([
+    [/UPDATE refresh_tokens SET revoked_at = NOW\(\) WHERE user_id = \$1 AND revoked_at IS NULL/, h.result([], 3)],
+    [/UPDATE users SET session_version/, h.result([], 1)],
+  ]);
+  const result = await authService.logoutAll(5);
+  assert.equal(result.revokedCount, 3);
+  assert.ok(h.usedSql(/session_version = session_version \+ 1/), 'session version must be incremented');
+});
+
+test('authenticate: token with sv below current session_version is refused (logout-all)', async () => {
+  const t = tokens.signAccessToken({ user_id: 7, email: 'x@y' }, ['ADMIN']);
+  h.script([[/FROM users u/, h.result([{ user_id: 7, email: 'x@y', account_status: 'ACTIVE', deleted_at: null, roles: ['ADMIN'], session_version: 2 }])]]);
+  assert.equal((await auth(mkReq(t))).status, 401, 'stale sv must be refused after logoutAll bumps session_version');
+});
+
+test('refresh: expired token triggers family revocation like reuse detection', async () => {
+  h.script([
+    [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-exp' }])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*ORDER BY token_hash FOR UPDATE/, h.result([{}])],
+    [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
+      h.result([{ user_id: 1, revoked_at: null, expires_at: new Date(Date.now() - 1000) }])],
+    [/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/, h.result([], 1)],
+  ]);
+  assert.equal((await authService.refresh('exp-token'.repeat(5)).catch((e) => e)).status, 401);
+  assert.ok(h.usedSql(/UPDATE refresh_tokens SET revoked_at.*WHERE family_id/), 'expired token must trigger family revocation');
+});
+
+test('refresh: success issues a new access/refresh pair with the original family_id', async () => {
+  h.script([
+    [/SELECT family_id FROM refresh_tokens WHERE token_hash/, h.result([{ family_id: 'fam-ok' }])],
+    [/SELECT 1 FROM refresh_tokens WHERE family_id.*ORDER BY token_hash FOR UPDATE/, h.result([{}])],
+    [/SELECT user_id, revoked_at, expires_at FROM refresh_tokens WHERE token_hash/,
+      h.result([{ user_id: 2, revoked_at: null, expires_at: new Date(Date.now() + 86400000) }])],
+    [/UPDATE refresh_tokens SET revoked_at.*WHERE token_hash/, h.result([], 1)],
+    [/SELECT \* FROM users WHERE user_id/, h.result([{ user_id: 2, email: 'u@x', account_status: 'ACTIVE', deleted_at: null }])],
+    [/FROM user_roles ur JOIN roles/, h.result([{ role_name: 'CANDIDATE' }])],
+    [/INSERT INTO refresh_tokens/, h.result([])],
+  ]);
+  const out = await authService.refresh('valid-token'.repeat(5));
+  assert.ok(out.accessToken, 'must return accessToken');
+  assert.ok(out.refreshToken, 'must return refreshToken');
+  const ins = h.calls.find((c) => /INSERT INTO refresh_tokens/.test(c.sql));
+  assert.equal(ins.params[2], 'fam-ok', 'new token must preserve the original family_id');
+});
+
+test('isSuperAdmin returns false for user with empty roles array', () => {
+  assert.equal(isSuperAdmin({ roles: [] }), false);
+});
+
+test('scope: allowDeleted=true returns a soft-deleted target without throwing', async () => {
+  h.script([
+    [/FROM users WHERE user_id/, h.result([target({ deleted_at: new Date() })])],
+    [/FROM user_roles ur JOIN roles/, h.result([{ role_name: 'CANDIDATE' }])],
+  ]);
+  const result = await scope.assertCanManageStudent(h.client, SUPER, 50, { allowDeleted: true });
+  assert.equal(result.user_id, 50, 'deleted target is returned when allowDeleted=true');
 });

@@ -364,3 +364,191 @@ test('college export: 404 for unknown college; otherwise a workbook with one row
   assert.equal(ws.rowCount, 2); assert.equal(ws.getRow(2).getCell('contest_score').value, 55.5);
   assert.equal(typeof ws.getRow(2).getCell('contest_score').value, 'number', 'scores are numeric, not strings');
 });
+
+/* ---------------------- regionService additional ---------------------- */
+
+test('createRegion: uppercases code, trims name, records audit', async () => {
+  h.script([[/INSERT INTO regions/, h.result([{ region_id: 3, region_code: 'BLR', region_name: 'Bangalore' }])],
+            [/INSERT INTO audit_logs/, h.result([], 1)]]);
+  const r = await regions.createRegion(h.client, SUPER, { code: 'blr', name: '  Bangalore  ' });
+  const ins = h.calls.find((c) => /INSERT INTO regions/.test(c.sql));
+  assert.equal(ins.params[0], 'BLR', 'code is uppercased');
+  assert.equal(ins.params[1], 'Bangalore', 'name is trimmed');
+  assert.equal(r.region_code, 'BLR');
+});
+
+test('updateRegion: 404 for unknown region; updates name and status selectively', async () => {
+  h.script([[/FROM regions WHERE region_id/, h.result([])]]);
+  assert.equal(await code(regions.updateRegion(h.client, SUPER, 99, { name: 'New' })), 404);
+  h.script([[/FROM regions WHERE region_id/, regionRow()],
+            [/UPDATE regions SET region_name/, h.result([{ region_id: 2, region_code: 'BLR', region_name: 'New', status: 'ACTIVE' }])],
+            [/INSERT INTO audit_logs/, h.result([], 1)]]);
+  const updated = await regions.updateRegion(h.client, SUPER, 2, { name: 'New', status: 'INACTIVE' });
+  assert.equal(updated.region_name, 'New');
+});
+
+test('listRegions: returns all regions without filter; with adminId filters by that admin', async () => {
+  h.script([[/SELECT r\.region_id/, h.result([{ region_id: 1 }, { region_id: 2 }])]]);
+  const all = await regions.listRegions(h.client);
+  assert.equal(all.length, 2);
+  h.reset(); h.script([[/SELECT r\.region_id/, h.result([{ region_id: 1 }])]]);
+  const mine = await regions.listRegions(h.client, { adminId: 10 });
+  assert.equal(mine.length, 1);
+  const q = h.calls[0];
+  assert.ok(q.params.includes(10), 'adminId is a bind parameter');
+});
+
+test('getRegion: returns region row; 404 for unknown id', async () => {
+  h.script([[/SELECT r\.region_id/, h.result([{ region_id: 2, region_name: 'Bangalore' }])]]);
+  const r = await regions.getRegion(h.client, 2);
+  assert.equal(r.region_name, 'Bangalore');
+  h.reset(); h.script([[/SELECT r\.region_id/, h.result([])]]);
+  assert.equal(await code(regions.getRegion(h.client, 99)), 404);
+});
+
+/* -------------------- accountService -------------------- */
+
+const { createStaffAccount, normaliseEmail } = require('../../src/services/accountService');
+
+test('normaliseEmail: trims whitespace and lowercases', () => {
+  assert.equal(normaliseEmail('  Admin@X.COM  '), 'admin@x.com');
+  assert.equal(normaliseEmail('a@b.com'), 'a@b.com');
+});
+
+test('createStaffAccount: hashes password, inserts ACTIVE account, adds role', async () => {
+  h.script([[/SELECT 1 FROM users WHERE email/, h.result([], 0)],
+            [/INSERT INTO users/, h.result([{ user_id: 7, email: 'newadmin@x.com' }])],
+            [/INSERT INTO user_roles/, h.result([], 1)]]);
+  const out = await createStaffAccount(h.client, { email: 'newadmin@x.com', password: 'Admin#12345', role: 'ADMIN', createdBy: 1 });
+  assert.equal(out.email, 'newadmin@x.com');
+  const ins = h.calls.find((c) => /INSERT INTO users/.test(c.sql));
+  assert.match(ins.params[1], /^\$2[aby]\$/, 'password is bcrypt-hashed, never stored plain');
+  assert.ok(h.usedSql(/INSERT INTO user_roles/));
+});
+
+test('createStaffAccount: rejects duplicate email with 409', async () => {
+  h.script([[/SELECT 1 FROM users WHERE email/, h.result([{ x: 1 }], 1)]]);
+  assert.equal(await code(createStaffAccount(h.client, { email: 'dup@x.com', password: 'Admin#12345', role: 'ADMIN', createdBy: 1 })), 409);
+});
+
+/* -------------------- authorAssetService -------------------- */
+
+const { listAuthored } = require('../../src/services/authorAssetService');
+
+test('authorAssetService: lists authored problems paged with correct bind parameters', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: '5' }])], [/FROM problems WHERE author_id/, h.result([{ problem_id: 1 }])]]);
+  const page = await listAuthored('problems', 3, { page: 0, size: 10, offset: 0 });
+  assert.equal(Number(page.totalElements), 5);
+  const q = h.calls[0];
+  assert.ok(q.params.includes(3), 'authorId must be a bind parameter');
+});
+
+test('authorAssetService: lists authored tracks paged', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: '2' }])], [/FROM tracks WHERE author_id/, h.result([{ track_id: 1 }])]]);
+  const page = await listAuthored('tracks', 3, { page: 0, size: 10, offset: 0 });
+  assert.equal(Number(page.totalElements), 2);
+});
+
+/* -------------------- directoryService additional -------------------- */
+
+test('listStudents: unassigned=true excludes students who are already in a region', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: 0 }])]]);
+  await directory.listStudents({ unassigned: true }, { page: 0, size: 20, offset: 0 });
+  assert.match(h.calls[0].sql, /cp\.region_id IS NULL/, 'unassigned filter restricts to region-less candidates');
+});
+
+test('listAuditLogs: empty filter returns all logs without undefined bind params', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: 0 }])]]);
+  await directory.listAuditLogs({}, { page: 0, size: 20, offset: 0 });
+  const q = h.calls[0];
+  assert.equal(q.params.filter((p) => p === undefined).length, 0, 'no undefined bind parameters');
+});
+
+test('listStudents: pagination metadata is returned accurately', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: '50' }])], [/SELECT u\.user_id/, h.result([])]]);
+  const page = await directory.listStudents({}, { page: 2, size: 20, offset: 40 });
+  assert.equal(page.page, 2);
+  assert.equal(page.size, 20);
+  assert.equal(Number(page.totalElements), 50);
+  assert.equal(page.totalPages, 3);
+});
+
+test('resync: 404 for unknown region; returns sync summary with revoked and added counts', async () => {
+  h.script([[/FROM regions WHERE region_id/, h.result([])]]);
+  assert.equal(await code(regions.resync(h.client, SUPER, 99)), 404);
+  h.reset();
+  h.script([[/FROM regions WHERE region_id/, regionRow()],
+            [/UPDATE admin_user_assignments/, h.result([], 1)],
+            [/INSERT INTO admin_user_assignments/, h.result([], 3)],
+            [/INSERT INTO audit_logs/, h.result([], 1)]]);
+  const r = await regions.resync(h.client, SUPER, 2);
+  assert.deepEqual(r, { revoked: 1, added: 3 });
+});
+
+test('listByRole: CANDIDATE returns student-only accounts with LIMIT/OFFSET as bind params', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: '7' }])], [/SELECT u\.user_id/, h.result([])]]);
+  const page = await directory.listByRole('CANDIDATE', { page: 0, size: 10, offset: 0 });
+  assert.equal(Number(page.totalElements), 7);
+  const q = h.calls[1];
+  assert.deepEqual(q.params, ['CANDIDATE', 10, 0], 'LIMIT and OFFSET are bind parameters');
+});
+
+test('assign AUTHOR: refuses non-ACTIVE account with 409', async () => {
+  withRoles(['CANDIDATE'], { account_status: 'DISABLED' });
+  assert.equal(await code(sa.assignAuthorRole(h.client, SUPER, 9, { firstName: 'A', lastName: 'B' })), 409);
+  withRoles(['CANDIDATE'], { account_status: 'PENDING' });
+  assert.equal(await code(sa.assignAuthorRole(h.client, SUPER, 9, { firstName: 'A', lastName: 'B' })), 409);
+});
+
+test('createAdmin: creates an ACTIVE admin account and returns userId and email', async () => {
+  h.script([
+    [/SELECT 1 FROM users WHERE email/, h.result([], 0)],
+    [/INSERT INTO users/, h.result([{ user_id: 7, email: 'newadmin2@x.com' }])],
+    [/INSERT INTO user_roles/, h.result([], 1)],
+    [/INSERT INTO audit_logs/, h.result([], 1)],
+  ]);
+  const out = await sa.createAdmin(h.client, SUPER, { email: 'newadmin2@x.com', password: 'Admin#12345', regionIds: [] });
+  assert.equal(out.email, 'newadmin2@x.com');
+  assert.equal(out.userId, 7);
+  assert.ok(h.usedSql(/INSERT INTO users/), 'must create a users row');
+  assert.ok(h.usedSql(/INSERT INTO user_roles/), 'must assign a role');
+});
+
+test('accessService: track grant with VIEW level stores VIEW instead of FULL', async () => {
+  managedStudent('ACTIVE', [
+    [/FROM tracks WHERE track_id/, h.result([{ x: 1 }])],
+    [/FROM candidate_track_access/, h.result([], 0)],
+    [/SELECT policy_id FROM access_policies/, h.result([{ policy_id: 2 }])],
+    [/INSERT INTO candidate_track_access/, h.result([{ access_id: 2 }])],
+  ]);
+  await access.grant(h.client, ADMIN, 'track', 50, 3, { levelAccess: 'VIEW' });
+  const ins = h.calls.find((c) => /INSERT INTO candidate_track_access/.test(c.sql));
+  assert.equal(ins.params[5], 'VIEW', 'VIEW level must be stored instead of FULL');
+});
+
+test('region: syncRegion reports zero revoked and zero added when cohort is already consistent', async () => {
+  h.script([[/UPDATE admin_user_assignments/, h.result([], 0)], [/INSERT INTO admin_user_assignments/, h.result([], 0)]]);
+  const r = await regions.syncRegion(h.client, 2, 1);
+  assert.deepEqual(r, { revoked: 0, added: 0 });
+});
+
+test('listStudents: search query is lowercased for case-insensitive LIKE matching', async () => {
+  h.script([[/COUNT\(\*\)/, h.result([{ n: 0 }])]]);
+  await directory.listStudents({ q: 'Alice' }, { page: 0, size: 20, offset: 0 });
+  const q = h.calls[0];
+  assert.ok(q.params.some((p) => typeof p === 'string' && p.includes('alice')), 'search term must be lowercased');
+  assert.ok(!q.params.some((p) => typeof p === 'string' && p.includes('Alice')), 'mixed-case term must not appear as-is');
+});
+
+test('accessService: grant with future expiresAt passes the value through as a bind parameter', async () => {
+  const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  managedStudent('ACTIVE', [
+    [/FROM problems WHERE problem_id/, h.result([{ x: 1 }])],
+    [/FROM candidate_problem_access/, h.result([], 0)],
+    [/SELECT policy_id FROM access_policies/, h.result([{ policy_id: 1 }])],
+    [/INSERT INTO candidate_problem_access/, h.result([{ access_id: 3 }])],
+  ]);
+  await access.grant(h.client, ADMIN, 'problem', 50, 3, { expiresAt: future });
+  const ins = h.calls.find((c) => /INSERT INTO candidate_problem_access/.test(c.sql));
+  assert.equal(ins.params[4], future, 'future expiresAt must be passed as a bind parameter');
+});

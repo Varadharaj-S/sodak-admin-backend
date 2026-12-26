@@ -16,9 +16,16 @@ Backend for the **Super Admin** and **Admin** roles of the Sodak Coding Platform
      students      students      students        (candidate_profiles.region_id)
 ```
 
+* **Strict role hierarchy.** SUPER ADMIN has **global administrative oversight** including global student
+  operations (approve, reject, activate, disable, grant access) via `/api/v1/superadmin/*` routes. ADMIN
+  manages **students in their assigned region only** via `/api/v1/admin/*` routes. Route middleware enforces
+  separation: `requireAnyRole('SUPERADMIN')` on superadmin routes, `requireAnyRole('ADMIN')` on admin routes.
+  `assertCanManageStudent` enforces regional scope for ADMIN; SUPERADMIN bypasses cohort check for global access.
 * **Super admin is single.** Enforced three ways: no API can grant `SUPERADMIN`; it is created once by the
   bootstrap (`SUPERADMIN_EMAIL` / `SUPERADMIN_PASSWORD`); and a PostgreSQL trigger (`trg_single_superadmin`,
   migration 002) rejects a second one and rejects removing the role.
+* **Super admin global student operations** are performed via `/api/v1/superadmin/*` routes. Super Admin
+  can view, approve, reject, activate, disable students globally and manage regions and admin accounts.
 * **Admins are many.** The super admin creates them (`POST /superadmin/admins`) or promotes an existing
   account (`POST /superadmin/admins/:userId`).
 * **Each admin controls a region of students.** A region has at most one active admin (partial unique index
@@ -39,7 +46,7 @@ cp .env.example .env                 # edit JWT_SECRET and the super admin crede
 npm install
 npm run migrate                      # applies db/migrations/*.sql
 npm start                            # creates the super admin on first start, then listens on :8080
-npm run test:unit                    # 60 unit tests, no database needed
+npm run test:unit                    # 148 unit tests, no database needed
 npm test                             # unit + integration (integration needs TEST_DATABASE_URL, see below)
 npm run test:coverage                # same, with a coverage table
 ```

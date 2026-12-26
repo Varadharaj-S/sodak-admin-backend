@@ -1,7 +1,8 @@
 // Hardened forward-only SQL migration runner:
 // - PostgreSQL advisory lock prevents concurrent runners
 // - SHA-256 checksums detect tampered migration files
-// - Legacy empty checksums (from before checksums were added) are backfilled, not rejected
+// - Legacy empty checksums require explicit MIGRATION_ALLOW_BACKFILL=true
+// - A trusted checksum manifest (db/migrations/checksums.json) can pre-verify legacy migrations
 // - Advisory lock is always released, even on error
 
 const fs = require('fs');
@@ -15,9 +16,20 @@ function checksum(content) {
   return crypto.createHash('sha256').update(content).digest('hex');
 }
 
+function loadManifest(dir) {
+  const manifestPath = path.join(dir, 'checksums.json');
+  if (!fs.existsSync(manifestPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (e) {
+    throw new Error(`Failed to parse migration manifest ${manifestPath}: ${e.message}`);
+  }
+}
+
 async function migrate() {
   const dir = path.join(__dirname, '..', 'db', 'migrations');
   const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+  const manifest = loadManifest(dir);
   const client = await pool.connect();
   let lockAcquired = false;
   try {
@@ -42,21 +54,61 @@ async function migrate() {
     const { rows } = await client.query('SELECT name, checksum FROM schema_migrations ORDER BY name');
     const done = new Map(rows.map((r) => [r.name, r.checksum]));
 
+    // Verify all historical migrations still exist on disk.
+    for (const [name] of done) {
+      const filePath = path.join(dir, name);
+      if (!fs.existsSync(filePath)) {
+        throw new Error(`Historical migration ${name} was applied but the file no longer exists on disk. Aborting.`);
+      }
+    }
+
+    // Verify all non-empty checksums match, and collect empty ones.
+    const needsBackfill = [];
+    for (const [name, existing] of done) {
+      const content = fs.readFileSync(path.join(dir, name), 'utf8');
+      const hash = checksum(content);
+      if (existing && existing !== '' && existing !== hash) {
+        throw new Error(`Checksum mismatch for ${name}: expected ${existing}, got ${hash}. Migration file was modified after it was applied.`);
+      }
+      if (!existing || existing === '') {
+        needsBackfill.push({ name, hash });
+      }
+    }
+
+    // Backfill empty checksums only with explicit operator authorization.
+    if (needsBackfill.length > 0) {
+      const allowBackfill = process.env.MIGRATION_ALLOW_BACKFILL === 'true';
+
+      for (const { name, hash } of needsBackfill) {
+        // If a trusted manifest exists, verify the hash against it.
+        if (manifest && manifest[name]) {
+          if (manifest[name] !== hash) {
+            throw new Error(
+              `Migration ${name} does not match the trusted manifest. ` +
+              `Manifest expects ${manifest[name]}, file has ${hash}. ` +
+              'The migration file may have been modified after deployment.');
+          }
+          console.log(`backfilling checksum for ${name} (verified against manifest)`);
+          await client.query('UPDATE schema_migrations SET checksum = $1 WHERE name = $2', [hash, name]);
+        } else if (allowBackfill) {
+          console.warn(`backfilling checksum for ${name} (MIGRATION_ALLOW_BACKFILL=true, no manifest verification)`);
+          await client.query('UPDATE schema_migrations SET checksum = $1 WHERE name = $2', [hash, name]);
+        } else {
+          throw new Error(
+            `Migration ${name} has an empty checksum and cannot be automatically verified. ` +
+            'To backfill, either:\n' +
+            '  1. Create db/migrations/checksums.json with trusted hashes, or\n' +
+            '  2. Set MIGRATION_ALLOW_BACKFILL=true after manually verifying migration history.\n' +
+            `Current file hash: ${hash}`);
+        }
+      }
+    }
+
     for (const f of files) {
+      if (done.has(f)) continue;
+
       const content = fs.readFileSync(path.join(dir, f), 'utf8');
       const hash = checksum(content);
-
-      if (done.has(f)) {
-        const existing = done.get(f);
-        if (!existing || existing === '') {
-          // Legacy migration applied before checksums — backfill it.
-          console.log(`backfilling checksum for ${f}`);
-          await client.query('UPDATE schema_migrations SET checksum = $1 WHERE name = $2', [hash, f]);
-        } else if (existing !== hash) {
-          throw new Error(`Checksum mismatch for ${f}: expected ${existing}, got ${hash}. Migration file was modified after it was applied.`);
-        }
-        continue;
-      }
 
       console.log(`applying ${f} (checksum: ${hash.slice(0, 12)}...)`);
       await client.query('BEGIN');
@@ -79,4 +131,8 @@ async function migrate() {
   }
 }
 
-migrate().catch((e) => { console.error(e); process.exit(1); });
+if (require.main === module) {
+  migrate().catch((e) => { console.error(e); process.exit(1); });
+}
+
+module.exports = { migrate, checksum, loadManifest };
